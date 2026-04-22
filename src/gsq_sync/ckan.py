@@ -92,6 +92,81 @@ class CkanClient:
         """Return all groups with name, title, and package_count."""
         return await self._get("group_list", {"all_fields": "true"})
 
+    async def list_report_types(
+        self, facet_field: str = "georesource_report_type", limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        """Return report-type facets from the QLD catalogue.
+
+        The GSQ portal doesn't use CKAN groups for its taxonomy — report types
+        live in the ``georesource_report_type`` extra and are exposed via Solr
+        facets. Falls back to CKAN groups when the facet is empty.
+        """
+        import json as _json
+        params = {
+            "rows": 0,
+            "q": "type:report",
+            "facet.field": _json.dumps([facet_field]),
+            "facet.limit": str(limit),
+        }
+        result = await self._get("package_search", params)
+        facets = result.get("search_facets", {}).get(facet_field, {})
+        items = facets.get("items", []) if isinstance(facets, dict) else []
+        if not items:
+            # Fall back to CKAN groups (single-group portals).
+            groups = await self.list_groups()
+            return [{
+                "name": g["name"],
+                "title": g.get("title") or g["name"],
+                "count": g.get("package_count", 0),
+            } for g in groups]
+        return [{
+            "name": self._shorten(i.get("name", "")),
+            "title": i.get("display_name") or self._shorten(i.get("name", "")),
+            "count": i.get("count", 0),
+            "uri": i.get("name", ""),
+        } for i in items]
+
+    async def list_recent_report_types(
+        self,
+        *,
+        facet_field: str = "georesource_report_type",
+        days: int = 7,
+        limit: int = 200,
+    ) -> list[dict[str, Any]]:
+        """Return report types with modified packages in the recent time window."""
+        import json as _json
+        from datetime import datetime, timedelta, timezone
+
+        date_from = (datetime.now(timezone.utc) - timedelta(days=days)).date().isoformat()
+        params = {
+            "rows": 0,
+            "q": "type:report",
+            "facet.field": _json.dumps([facet_field]),
+            "facet.limit": str(limit),
+            "fq": f"metadata_modified:[{date_from}T00:00:00Z TO *]",
+        }
+        result = await self._get("package_search", params)
+        facets = result.get("search_facets", {}).get(facet_field, {})
+        items = facets.get("items", []) if isinstance(facets, dict) else []
+        return [
+            {
+                "name": self._shorten(i.get("name", "")),
+                "title": i.get("display_name") or self._shorten(i.get("name", "")),
+                "count": int(i.get("count", 0) or 0),
+                "uri": i.get("name", ""),
+            }
+            for i in items
+            if i.get("name")
+        ]
+
+    @staticmethod
+    def _shorten(uri: str) -> str:
+        """Turn a linked-data URI into a short name (last path segment)."""
+        if not uri:
+            return ""
+        tail = uri.rstrip("/").rsplit("/", 1)[-1]
+        return tail or uri
+
     async def search_packages(
         self,
         group: str | None = None,

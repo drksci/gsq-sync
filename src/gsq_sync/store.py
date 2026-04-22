@@ -50,6 +50,14 @@ CREATE TABLE IF NOT EXISTS scan_log (
     removed     INTEGER NOT NULL DEFAULT 0
 );
 
+CREATE TABLE IF NOT EXISTS report_types (
+    name         TEXT PRIMARY KEY,
+    title        TEXT,
+    count        INTEGER NOT NULL DEFAULT 0,
+    facet_field  TEXT,   -- which CKAN facet/extra it came from
+    last_seen    TEXT
+);
+
 CREATE INDEX IF NOT EXISTS idx_resources_state       ON resources (state);
 CREATE INDEX IF NOT EXISTS idx_resources_group       ON resources (group_name);
 CREATE INDEX IF NOT EXISTS idx_resources_pkg         ON resources (package_id);
@@ -232,6 +240,13 @@ class Store:
             row = await cur.fetchone()
         return row["n"] if row else 0
 
+    async def package_count_for_group(self, group: str) -> int:
+        async with self._conn().execute(
+            "SELECT COUNT(*) AS n FROM packages WHERE group_name = ?", (group,)
+        ) as cur:
+            row = await cur.fetchone()
+        return row["n"] if row else 0
+
     async def total_bytes_pending(self, group: str | None = None) -> int:
         sql = (
             "SELECT COALESCE(SUM(size), 0) AS total FROM resources "
@@ -296,6 +311,144 @@ class Store:
         ) as cur:
             row = await cur.fetchone()
         return row["ts"] if row else None
+
+    # ── report types (cached facet list) ──────────────────────────────────────
+
+    async def list_report_types(self) -> list[dict[str, Any]]:
+        """Return cached report types, ordered by count desc."""
+        async with self._conn().execute(
+            "SELECT * FROM report_types ORDER BY count DESC, name ASC"
+        ) as cur:
+            rows = await cur.fetchall()
+        return [dict(r) for r in rows]
+
+    async def list_group_rollups(self) -> dict[str, dict[str, Any]]:
+        """Return local package/resource summary keyed by report type."""
+        rollups: dict[str, dict[str, Any]] = {}
+
+        async with self._conn().execute(
+            """
+            SELECT
+                group_name,
+                COUNT(DISTINCT package_id) AS packages,
+                SUM(CASE WHEN state = 'complete' THEN 1 ELSE 0 END) AS complete_files,
+                SUM(CASE WHEN state IN ('pending', 'partial', 'error') THEN 1 ELSE 0 END) AS pending_files,
+                COUNT(*) AS total_files,
+                SUM(COALESCE(size, 0)) AS remote_bytes,
+                SUM(
+                    CASE
+                        WHEN state = 'complete' THEN COALESCE(bytes_written, size, 0)
+                        ELSE COALESCE(bytes_written, 0)
+                    END
+                ) AS local_bytes
+            FROM resources
+            WHERE group_name IS NOT NULL AND group_name != ''
+            GROUP BY group_name
+            """
+        ) as cur:
+            for row in await cur.fetchall():
+                rollups[row["group_name"]] = {
+                    "packages": int(row["packages"] or 0),
+                    "complete_files": int(row["complete_files"] or 0),
+                    "pending_files": int(row["pending_files"] or 0),
+                    "total_files": int(row["total_files"] or 0),
+                    "remote_bytes": int(row["remote_bytes"] or 0),
+                    "local_bytes": int(row["local_bytes"] or 0),
+                    "last_scan": None,
+                }
+
+        async with self._conn().execute(
+            """
+            SELECT group_name, MAX(ts) AS last_scan
+            FROM scan_log
+            WHERE group_name IS NOT NULL AND group_name != ''
+            GROUP BY group_name
+            """
+        ) as cur:
+            for row in await cur.fetchall():
+                bucket = rollups.setdefault(
+                    row["group_name"],
+                    {
+                        "packages": 0,
+                        "complete_files": 0,
+                        "pending_files": 0,
+                        "total_files": 0,
+                        "remote_bytes": 0,
+                        "local_bytes": 0,
+                        "last_scan": None,
+                    },
+                )
+                bucket["last_scan"] = row["last_scan"]
+
+        return rollups
+
+    async def list_package_rollups(
+        self, group: str | None = None
+    ) -> dict[str, dict[str, Any]]:
+        """Return package/resource summary keyed by package id."""
+        sql = """
+            SELECT
+                p.id AS package_id,
+                p.group_name,
+                p.title,
+                p.metadata_modified,
+                COUNT(r.id) AS total_files,
+                SUM(CASE WHEN r.state = 'complete' THEN 1 ELSE 0 END) AS complete_files,
+                SUM(CASE WHEN r.state IN ('pending', 'partial', 'error') THEN 1 ELSE 0 END) AS pending_files,
+                SUM(COALESCE(r.size, 0)) AS remote_bytes,
+                SUM(
+                    CASE
+                        WHEN r.state = 'complete' THEN COALESCE(r.bytes_written, r.size, 0)
+                        ELSE COALESCE(r.bytes_written, 0)
+                    END
+                ) AS local_bytes
+            FROM packages AS p
+            LEFT JOIN resources AS r ON r.package_id = p.id
+        """
+        params: list[Any] = []
+        if group:
+            sql += " WHERE p.group_name = ?"
+            params.append(group)
+        sql += " GROUP BY p.id, p.group_name, p.title, p.metadata_modified"
+
+        rollups: dict[str, dict[str, Any]] = {}
+        async with self._conn().execute(sql, params) as cur:
+            for row in await cur.fetchall():
+                rollups[row["package_id"]] = {
+                    "package_id": row["package_id"],
+                    "group_name": row["group_name"],
+                    "title": row["title"],
+                    "metadata_modified": row["metadata_modified"],
+                    "total_files": int(row["total_files"] or 0),
+                    "complete_files": int(row["complete_files"] or 0),
+                    "pending_files": int(row["pending_files"] or 0),
+                    "remote_bytes": int(row["remote_bytes"] or 0),
+                    "local_bytes": int(row["local_bytes"] or 0),
+                }
+        return rollups
+
+    async def replace_report_types(
+        self,
+        types: list[dict[str, Any]],
+        *,
+        facet_field: str,
+        now_iso: str,
+    ) -> None:
+        """Atomically replace the cached report-type list.
+
+        *types* items must have keys: name, title, count.
+        """
+        db = self._conn()
+        await db.execute("DELETE FROM report_types")
+        for t in types:
+            await db.execute(
+                "INSERT OR REPLACE INTO report_types "
+                "(name, title, count, facet_field, last_seen) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (t["name"], t.get("title") or t["name"],
+                 int(t.get("count", 0)), facet_field, now_iso),
+            )
+        await db.commit()
 
     async def search_packages(
         self,

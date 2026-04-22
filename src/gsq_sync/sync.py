@@ -146,7 +146,7 @@ class SyncEngine:
         # Apply any caller-supplied filter predicates (placeholder for extension).
         filtered = _apply_filters(pending, filters)
         total_bytes = sum(r.get("size") or 0 for r in filtered)
-        report_count = await self._store.resource_count_for_group(group)
+        report_count = await self._store.package_count_for_group(group)
         return Plan(files=len(filtered), bytes=total_bytes, reports=report_count)
 
     # ── run ───────────────────────────────────────────────────────────────────
@@ -246,6 +246,7 @@ def _apply_filters(
     Supported keys:
     - ``min_size`` / ``max_size``: integer byte bounds on ``size``.
     - ``filename_contains``: case-insensitive substring match on ``filename``.
+    - ``package_id`` / ``package_ids``: restrict to one or more package ids.
     - ``state``: exact match (or list) on ``state``.
     """
     result = resources
@@ -255,10 +256,15 @@ def _apply_filters(
     min_size: int | None = filters.get("min_size")
     max_size: int | None = filters.get("max_size")
     name_contains: str | None = filters.get("filename_contains")
+    package_id: str | None = filters.get("package_id")
+    package_ids: list[str] | None = filters.get("package_ids")
     state_filter: str | list[str] | None = filters.get("state")
 
     if isinstance(state_filter, str):
         state_filter = [state_filter]
+    if package_id:
+        package_ids = [package_id]
+    package_ids_set = set(package_ids or [])
 
     filtered: list[dict[str, Any]] = []
     for r in result:
@@ -268,6 +274,8 @@ def _apply_filters(
         if max_size is not None and size > max_size:
             continue
         if name_contains and name_contains.lower() not in (r.get("filename") or "").lower():
+            continue
+        if package_ids_set and (r.get("package_id") or "") not in package_ids_set:
             continue
         if state_filter and r.get("state") not in state_filter:
             continue

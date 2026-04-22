@@ -1,4 +1,4 @@
-"""Big Lez-style copy for every user-facing string in the app.
+"""User-facing copy for every visible string in the app.
 
 One place. One voice. If a string is shown to the user, it comes from here.
 """
@@ -10,179 +10,180 @@ from typing import Any
 
 # ── Button labels (deterministic — same button = same words) ──────────────────
 BUTTONS = {
-    "start":           "Send it cunt",
-    "pause":           "Chuck a sickie",
-    "resume":          "Back on the tools",
-    "cancel":          "Yeah nah",
-    "confirm":         "Fark it, do it",
-    "quit":            "Piss off",
-    "quit_confirm":    "Yeah piss off",
-    "rescan":          "Have a sniff",
-    "follow":          "Keep tabs",
-    "unfollow":        "Stop stalkin",
-    "browse":          "Pick a spot",
-    "retry":           "Have another go",
-    "skip":            "Rack off this one",
-    "proceed_anyway":  "Send it anyway cunt",
-    "delete":          "Nuke it",
-    "delete_confirm":  "Yeah nuke it",
-    "ok":              "Sweet",
+    "start":           "Sync now",
+    "pause":           "Pause",
+    "resume":          "Resume",
+    "cancel":          "Cancel",
+    "confirm":         "Continue",
+    "quit":            "Quit",
+    "quit_confirm":    "Quit now",
+    "rescan":          "Refresh",
+    "follow":          "Follow",
+    "unfollow":        "Unfollow",
+    "browse":          "Browse",
+    "retry":           "Try again",
+    "skip":            "Skip",
+    "proceed_anyway":  "Continue anyway",
+    "delete":          "Delete",
+    "delete_confirm":  "Delete now",
+    "ok":              "OK",
     "details":         "Tell me more",
-    "close":           "Shut it",
+    "close":           "Close",
 }
 
 # ── Dialog titles ─────────────────────────────────────────────────────────────
 TITLES = {
-    "preflight":       "Oi — sanity check cunt",
-    "insufficient":    "Strewth, ya disk's cooked",
-    "quit_mid_sync":   "Really? Mid-sync ya dog?",
-    "delete_reports":  "Deletin for real?",
-    "overwrite":       "File's already there mate",
-    "error":           "Fark.",
-    "warning":         "Heads up cunt.",
-    "success":         "Sick as.",
-    "nothing_new":     "Ya already got the lot.",
-    "offline":         "CKAN's havin a moment.",
-    "first_run":       "Righto, fresh install ay.",
+    "preflight":       "Preflight check",
+    "insufficient":    "Not enough space",
+    "quit_mid_sync":   "Quit while syncing?",
+    "delete_reports":  "Delete downloaded reports?",
+    "overwrite":       "Replace existing file?",
+    "error":           "Something went wrong",
+    "warning":         "Heads up",
+    "success":         "All set",
+    "nothing_new":     "Nothing new to download",
+    "offline":         "Catalogue unavailable",
+    "first_run":       "Welcome to gsq-sync",
 }
 
 # ── Error wrappers (pool — random pick for variety) ───────────────────────────
 ERRORS = {
     "network_down": [
-        "Internet's farked cunt. Check ya wi-fi.",
-        "Can't raise CKAN mate — modem turned into a brick?",
-        "Network's deader than disco. Give it a squiz.",
-        "No signal dog. Router needs a kick.",
+        "The network is unavailable. Check your connection and try again.",
+        "Couldn't reach the catalogue service. Verify the connection and retry.",
+        "The connection dropped before the request completed.",
+        "No response from CKAN. Try again in a moment.",
     ],
     "ckan_api_error": [
-        "CKAN spat the dummy. {detail}",
-        "API chucked a wobbly: {detail}",
-        "Server said fark off cunt ({status}). Tryin again shortly.",
-        "GSQ's backend's havin a sook: {detail}",
+        "CKAN returned an API error: {detail}",
+        "The catalogue API responded with an error: {detail}",
+        "The server returned status {status}. Please try again shortly.",
+        "The GSQ catalogue couldn't complete that request: {detail}",
     ],
     "download_failed": [
-        "File {name} got rooted on the way down. Retryin.",
-        "Download carked it — {detail}. Back to the queue.",
-        "That one shat itself: {name} ({detail})",
-        "Oi, {name} didn't land clean. Giving it another crack.",
+        "Download failed for {name}. Retrying.",
+        "Couldn't download {name}: {detail}. Putting it back in the queue.",
+        "That file didn't complete cleanly: {name} ({detail})",
+        "{name} failed to download. Trying again.",
     ],
     "disk_full": [
-        "Disk's chockers mate — {free} free, need {need}.",
-        "No room at the inn cunt. {free} left.",
-        "Ya hard drive's about to explode. Free up some space ya hoarder.",
-        "Storage is stuffed. Get the broom out.",
+        "Not enough free disk space: {free} available, {need} required.",
+        "The target drive is low on space. Only {free} remaining.",
+        "Storage is nearly full. Free up some space and try again.",
+        "There isn't enough room for this download set.",
     ],
     "permission_denied": [
-        "Ya don't have the keys for {path} cunt. Check permissions.",
-        "OS said nah to {path}. Sort ya perms.",
-        "Locked out of {path} — sudo or bail.",
+        "You don't have permission to write to {path}.",
+        "The OS denied access to {path}. Check folder permissions.",
+        "Can't write to {path}. Choose another location or update permissions.",
     ],
     "file_corrupt": [
-        "{name}'s come through munted. Redoin it.",
-        "Hash don't match on {name} — dodgy. Retrying.",
-        "Checksum's cooked on {name}. Fresh pull queued.",
+        "{name} appears to be corrupted. Downloading it again.",
+        "Checksum mismatch for {name}. Retrying.",
+        "{name} didn't validate cleanly, so it's been queued for a fresh download.",
     ],
     "rate_limited": [
-        "CKAN said slow down cunt. Chillin {seconds}s.",
-        "Easy tiger — rate limited. Sippin a tinny for {seconds}s.",
-        "Throttled ay. Havin a smoko for {seconds}s.",
+        "CKAN asked us to slow down. Waiting {seconds}s.",
+        "Rate limited by the catalogue. Pausing for {seconds}s.",
+        "Request throttled. Retrying in {seconds}s.",
     ],
     "timeout": [
-        "{name} took too bloody long. Giving up on that one.",
-        "Timeout on {name} — CKAN's asleep maybe.",
-        "{name} fell off the perch. Retry later.",
+        "{name} took too long to respond.",
+        "Timed out while downloading {name}.",
+        "{name} exceeded the timeout window. Try again later.",
     ],
     "auth_failed": [
-        "CKAN told us to get rooted — auth busted.",
-        "Credentials ain't it cunt. Check ya API key.",
+        "Authentication failed for the catalogue request.",
+        "Those credentials weren't accepted. Check the API key and try again.",
     ],
     "unknown": [
-        "Somethin's farked: {detail}",
-        "Yeah nah — {detail}",
-        "That ain't right: {detail}",
+        "Unexpected error: {detail}",
+        "Something unexpected happened: {detail}",
+        "That didn't complete successfully: {detail}",
     ],
 }
 
 # ── Warnings ──────────────────────────────────────────────────────────────────
 WARNINGS = {
-    "low_disk":        "Oi, disk's gettin thin — {free} left. Reckon ya want to clear some?",
-    "slow_network":    "Bandwidth's crawlin ay. Gonna take a while.",
-    "partial_scan":    "Scan only got halfway cunt — retry when ya ready.",
-    "stale_metadata":  "Metadata's gettin whiffy ({age} old). Rescan recommended.",
-    "many_errors":     "Fark load of errors ({n}) — might be a bigger issue.",
-    "unsaved_changes": "Got unfinished business ay. Finish up first?",
+    "low_disk":        "Free space is getting low: {free} remaining.",
+    "slow_network":    "The connection is slow right now, so this may take a while.",
+    "partial_scan":    "The refresh only completed partially. Retry when you're ready.",
+    "stale_metadata":  "Catalogue metadata is {age} old. A refresh is recommended.",
+    "many_errors":     "There have been {n} recent errors. It may be worth checking the logs.",
+    "unsaved_changes": "There are unfinished changes here. Finish those first?",
 }
 
 # ── Confirm prompts (body text — titles come from TITLES) ─────────────────────
 CONFIRMS = {
     "start_sync":
-        "Bouta pull {files} files · {size} total.\n"
-        "Reckon {eta} · landin in {path}.\n"
-        "Send it cunt?",
+        "About to download {files} files · {size} total.\n"
+        "Estimated time: {eta} · destination: {path}.\n"
+        "Continue?",
     "insufficient_disk":
-        "Need {need}, got {free}.\n"
-        "That's {shortage} short ya dog.\n"
-        "Send it anyway and watch it cark it? Or pick another spot?",
+        "Need {need}, but only {free} is available.\n"
+        "That leaves a shortfall of {shortage}.\n"
+        "Continue anyway, or choose another location?",
     "quit_mid_sync":
-        "Ya got {active} active downloads n {pending} queued.\n"
-        "State'll be saved — resumable later.\n"
-        "Still pissin off?",
+        "There are {active} active downloads and {pending} queued.\n"
+        "Progress will be saved so the sync can resume later.\n"
+        "Quit anyway?",
     "delete_reports":
-        "Bouta delete {count} reports ({size}) from {path}.\n"
-        "Gone for good cunt. Sure?",
+        "This will delete {count} reports ({size}) from {path}.\n"
+        "This action can't be undone.\n"
+        "Continue?",
     "overwrite":
         "{name} already on disk ({size}).\n"
         "Remote's {remote_size} — {action_hint}.\n"
-        "Clobber the local copy?",
+        "Replace the local copy?",
     "first_run":
-        "No config found — fresh install.\n"
+        "No config found, so we'll start with the default setup.\n"
         "Default sync folder: {path}.\n"
-        "Sweet as, or pick somewhere else?",
+        "Use that location or choose another?",
 }
 
 # ── Success messages ──────────────────────────────────────────────────────────
 SUCCESS = {
     "sync_complete": [
-        "Done n dusted cunt. {count} reports, {size}, {elapsed}.",
-        "Ya beauty — {count} down in {elapsed}. Put the kettle on.",
-        "Smashed it. {count} reports, {size}. Onya.",
-        "All sorted ay. {count} reports in {elapsed}.",
+        "Sync complete: {count} reports, {size}, {elapsed}.",
+        "Finished downloading {count} reports in {elapsed}.",
+        "Everything landed cleanly: {count} reports, {size}.",
+        "All set. Downloaded {count} reports in {elapsed}.",
     ],
     "scan_complete": [
-        "Scan's done — {new} new, {updated} updated.",
-        "Had a squiz — {new} fresh ones for ya.",
-        "Scout's back: {new} new, {updated} changed.",
+        "Refresh complete: {new} new, {updated} updated.",
+        "Catalogue refresh found {new} new items.",
+        "Refresh finished: {new} new, {updated} changed.",
     ],
     "resume_complete": [
-        "Back in business — picked up {count} half-done ones.",
-        "Resumed {count} partials cunt, no worries.",
+        "Resumed {count} partial downloads.",
+        "Picked up {count} incomplete downloads and continued them.",
     ],
     "index_written": [
-        "Index.xlsx fresh outta the oven.",
-        "Spreadsheet's ready, open that bad boy.",
+        "The index spreadsheet is ready.",
+        "Finished writing `index.xlsx`.",
     ],
 }
 
 # ── Empty / zero states ───────────────────────────────────────────────────────
 EMPTY = {
-    "no_reports":      "Nothin in the catalogue for that filter cunt.",
-    "no_new":          "Ya already got the lot. Sit tight for the next scan.",
-    "no_followed":     "Ain't followin any types yet — pick one from the list.",
-    "no_history":      "First run ay. Fresh slate.",
-    "no_errors":       "Clean as a whistle. Zero errors.",
+    "no_reports":      "No reports matched that search yet.",
+    "no_new":          "You're already up to date for that selection.",
+    "no_followed":     "No followed report types yet. Pick one from the list to pin it.",
+    "no_history":      "No activity yet. This looks like a fresh start.",
+    "no_errors":       "No recent errors.",
 }
 
 # ── Status / live log line prefixes ───────────────────────────────────────────
 STATUS = {
-    "scanning":        "Havin a sniff around CKAN...",
-    "downloading":     "Pullin {name}...",
-    "resuming":        "Back on {name} @ {pct}%...",
-    "writing_index":   "Cookin the index.xlsx...",
-    "writing_bibtex":  "Jottin the bibtex for {id}...",
-    "paused":          "On the piss. Paused.",
-    "rate_sleeping":   "Takin a breather ({seconds}s)...",
-    "connecting":      "Knockin on CKAN's door...",
-    "idle":            "Waitin for orders cunt.",
+    "scanning":        "Checking CKAN for report changes...",
+    "downloading":     "Downloading {name}...",
+    "resuming":        "Resuming {name} at {pct}%...",
+    "writing_index":   "Writing `index.xlsx`...",
+    "writing_bibtex":  "Writing BibTeX for {id}...",
+    "paused":          "Paused.",
+    "rate_sleeping":   "Waiting {seconds}s before retrying...",
+    "connecting":      "Connecting to the GSQ catalogue...",
+    "idle":            "Ready.",
 }
 
 # ── Log line glyphs (prefix each entry in the live log) ───────────────────────
@@ -194,7 +195,7 @@ GLYPHS = {
     "new":     "★",   # new since last scan
     "skip":    "—",   # skipped
     "pause":   "⏸",   # paused
-    "done":    "🍺",   # batch complete (earned it)
+    "done":    "✓",   # batch complete
 }
 
 

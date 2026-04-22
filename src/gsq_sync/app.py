@@ -8,6 +8,8 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
+from rich.table import Table
+from rich.text import Text
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Container, Horizontal, Vertical
@@ -17,13 +19,14 @@ from textual.widgets import (
     Button,
     DataTable,
     Footer,
-    Header,
     Input,
     Label,
+    ListItem,
+    ListView,
+    LoadingIndicator,
     Markdown,
     ProgressBar,
-    RichLog,
-    Select,
+    Rule,
     Static,
 )
 
@@ -39,40 +42,562 @@ from .store import Store
 from .sync import Event, SyncEngine
 
 
-class PreviewScreen(Screen):
-    """Full-screen preview of a downloaded file. Pushed from HomeScreen on Enter."""
+class PreviewBrowserScreen(Screen):
+    """Collection view for a report type, with live indexing and ad-hoc downloads."""
     BINDINGS = [
-        Binding("escape", "app.pop_screen", "back"),
-        Binding("q", "app.pop_screen", "back"),
+        Binding("left", "app.pop_screen", "back", priority=True),
+        Binding("escape", "app.pop_screen", "back", show=False, priority=True),
+        Binding("q", "app.pop_screen", "back", show=False, priority=True),
+        Binding("enter", "download_selected", "download", priority=True),
+        Binding("r", "refresh_index", "refresh", priority=True),
+        Binding("space", "toggle_follow", "follow", priority=True),
+        Binding("slash", "search", "search", priority=True),
     ]
     DEFAULT_CSS = """
-    PreviewScreen { background: #eff1f5; }
-    #title-bar { background: #1e66f5; color: #eff1f5; padding: 0 1; text-style: bold; height: 1; }
-    #preview-body { padding: 1 2; }
+    PreviewBrowserScreen { background: $background; }
+    #pb-title {
+        background: $surface;
+        color: $foreground;
+        padding: 0 2;
+        text-style: bold;
+        height: 1;
+    }
+    #pb-summary {
+        background: $surface;
+        color: $foreground;
+        padding: 1 2;
+        height: auto;
+    }
+    #pb-status-row {
+        height: auto;
+        padding: 0 2 1 2;
+        background: $surface;
+    }
+    #pb-loading {
+        width: 2;
+        color: $secondary;
+        margin-right: 1;
+    }
+    #pb-sync-state {
+        width: 1fr;
+        color: $foreground;
+    }
+    #pb-progress {
+        width: 1fr;
+        margin-left: 1;
+    }
+    #pb-body {
+        height: 1fr;
+        padding: 0 2 1 2;
+    }
+    #pb-table-pane {
+        width: 1fr;
+        background: $surface;
+        padding: 1 1 0 1;
+        border: round $panel;
+    }
+    #pb-table-kicker {
+        color: $secondary;
+        text-style: bold;
+    }
+    #pb-table-subtitle {
+        color: $text-muted;
+        padding-bottom: 1;
+    }
+    #pb-table {
+        height: 1fr;
+        background: $background;
+    }
+    #pb-side {
+        width: 38;
+        min-width: 34;
+        margin-left: 1;
+    }
+    .pb-card {
+        background: $surface;
+        padding: 1 2;
+        border: round $panel;
+        height: auto;
+        margin-bottom: 1;
+    }
+    #pb-empty {
+        color: $text-muted;
+        padding-top: 1;
+    }
+    DataTable { background: $background; }
+    DataTable > .datatable--cursor        { background: $primary;   color: $surface; text-style: bold; }
+    DataTable > .datatable--cursor-fixed  { background: $primary;   color: $surface; }
+    DataTable > .datatable--hover         { background: $panel; }
+    DataTable > .datatable--header        { background: $surface;   color: $secondary; text-style: bold; }
+    DataTable > .datatable--odd-row       { background: $background; }
+    DataTable > .datatable--even-row      { background: $panel; }
+    Footer {
+        background: $surface;
+        color: $foreground;
+    }
     """
 
-    def __init__(self, path: Path) -> None:
+    def __init__(
+        self,
+        sync_root: Path,
+        cfg: Config,
+        store: Store,
+        client: CkanClient,
+        group: str,
+        group_title: str,
+    ) -> None:
         super().__init__()
-        self.path = path
+        self.sync_root = sync_root
+        self.cfg = cfg
+        self.store = store
+        self.client = client
+        self.engine = SyncEngine(cfg, store, client)
+        self.group = group
+        self.group_title = group_title
+        self._packages: list[dict[str, Any]] = []
+        self._package_rollups: dict[str, dict[str, Any]] = {}
+        self._selected_package: str | None = None
+        self._row_state: dict[str, str] = {}
+        self._load_task: Any = None
+        self._download_task: Any = None
 
     def compose(self) -> ComposeResult:
-        yield Static(f"  {self.path.name}    [dim](esc to close)[/]", id="title-bar")
-        yield Markdown(preview.render(self.path), id="preview-body")
+        yield Static(
+            f"  {self.group_title}    [dim](left back · enter download · / search · r refresh)[/]",
+            id="pb-title",
+        )
+        yield Static(id="pb-summary")
+        with Horizontal(id="pb-status-row"):
+            yield LoadingIndicator(id="pb-loading")
+            yield Static(id="pb-sync-state")
+            yield ProgressBar(show_eta=False, id="pb-progress")
+        with Horizontal(id="pb-body"):
+            with Vertical(id="pb-table-pane"):
+                yield Static("Reports", id="pb-table-kicker")
+                yield Static(
+                    "Open the collection once and it will index package metadata from CKAN when needed.",
+                    id="pb-table-subtitle",
+                )
+                yield DataTable(id="pb-table", cursor_type="row", zebra_stripes=True)
+                yield Static(id="pb-empty")
+            with Vertical(id="pb-side"):
+                yield Static(id="pb-detail", classes="pb-card")
+                yield Static(id="pb-files", classes="pb-card")
         yield Footer()
+
+    async def on_mount(self) -> None:
+        sounds.play("notify")
+        table = self.query_one("#pb-table", DataTable)
+        table.add_column("State", key="state", width=12)
+        table.add_column("Report", key="title")
+        table.add_column("Files", key="files", width=7)
+        table.add_column("Ready", key="ready", width=7)
+        table.add_column("Queue", key="queued", width=7)
+        table.add_column("Remote", key="remote", width=10)
+        table.add_column("Local", key="local", width=10)
+        table.add_column("Updated", key="updated", width=10)
+        table.focus()
+        self._load_task = self.run_worker(
+            self._load_packages(index_if_empty=True),
+            exclusive=True,
+            group=f"collection-load-{self.group}",
+        )
+
+    async def on_unmount(self) -> None:
+        for task in (self._load_task, self._download_task):
+            try:
+                if task is not None:
+                    task.cancel()
+            except Exception:
+                pass
+
+    def action_command_palette(self) -> None:
+        self.action_search()
+
+    def on_input_changed(self, event: Input.Changed) -> None:
+        if event.input.id != "table-filter":
+            return
+        self._filter_query = event.value
+        self._render_types(self._raw_types())
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        if event.input.id != "table-filter":
+            return
+        self.action_focus_list()
+
+    def action_search(self) -> None:
+        self.app.push_screen(
+            SearchScreen(
+                self.client,
+                self.store,
+                scope_group=self.group,
+                scope_label=self.group_title,
+            ),
+            self._after_search,
+        )
+
+    def _after_search(self, hit: SearchHit | None) -> None:
+        if hit is None:
+            return
+        if hit.package_id:
+            self._move_to_package(hit.package_id)
+
+    def _count_markup(self, value: int, *, width: int = 6, color: str = "#ffffff") -> str:
+        return f"[{color}]{fmt.count(value).rjust(width)}[/]"
+
+    def _make_kv_grid(self, title: str, rows: list[tuple[str, str]]) -> Table:
+        grid = Table.grid(expand=True, padding=(0, 1))
+        grid.title = f"[bold #7aa2f7]{title}[/]"
+        grid.add_column(style="#8c8c94", width=13, no_wrap=True)
+        grid.add_column(style="#ffffff", ratio=1)
+        for label, value in rows:
+            grid.add_row(Text.from_markup(label), Text.from_markup(value))
+        return grid
+
+    def _set_status(self, message: str, *, active: bool, progress_total: int = 0, progress_done: int = 0) -> None:
+        self.query_one("#pb-sync-state", Static).update(message)
+        self.query_one("#pb-loading", LoadingIndicator).display = active
+        self.query_one("#pb-progress", ProgressBar).update(
+            total=max(progress_total, 1),
+            progress=max(progress_done, 0),
+        )
+
+    def _group_rollup(self) -> dict[str, Any]:
+        return (self._local_rollups if hasattr(self, "_local_rollups") else {}).get(self.group, {})
+
+    def _follow_markup(self) -> str:
+        if self.group in self.cfg.followed_types:
+            return "[#7aa2f7]followed[/]"
+        return "[#8c8c94]manual[/]"
+
+    def _package_status(self, package_id: str) -> str:
+        if package_id in self._row_state:
+            return self._row_state[package_id]
+        rollup = self._package_rollups.get(package_id, {})
+        pending = int(rollup.get("pending_files", 0) or 0)
+        ready = int(rollup.get("complete_files", 0) or 0)
+        total = int(rollup.get("total_files", 0) or 0)
+        if pending:
+            return f"[#e0af68]{fmt.count(pending)} queued[/]"
+        if ready and ready == total and total:
+            return "[#9ece6a]ready[/]"
+        if ready:
+            return f"[#7aa2f7]{fmt.count(ready)} local[/]"
+        return "[#8c8c94]indexed[/]"
+
+    def _render_summary(self) -> None:
+        rollup = self._group_rollup()
+        summary = self.query_one("#pb-summary", Static)
+        packages = len(self._packages)
+        ready_files = int(rollup.get("complete_files", 0) or 0)
+        queued_files = int(rollup.get("pending_files", 0) or 0)
+        total_files = int(rollup.get("total_files", 0) or 0)
+        summary.update(
+            self._make_kv_grid(
+                "Collection",
+                [
+                    ("Mode", self._follow_markup()),
+                    ("Reports", fmt.count(packages)),
+                    ("Ready files", fmt.count(ready_files)),
+                    ("Queued files", fmt.count(queued_files)),
+                    ("Remote size", fmt.bytes_(int(rollup.get("remote_bytes", 0) or 0))),
+                    ("Local size", fmt.bytes_(int(rollup.get("local_bytes", 0) or 0))),
+                ],
+            )
+        )
+        active = queued_files > 0
+        status = (
+            f"[#e0af68]{fmt.count(queued_files)} files queued in this collection[/]"
+            if active
+            else "[#9ece6a]Collection index is ready for ad-hoc downloads[/]"
+        )
+        self._set_status(status, active=active, progress_total=total_files, progress_done=ready_files)
+
+    def _render_detail(self) -> None:
+        detail = self.query_one("#pb-detail", Static)
+        files_card = self.query_one("#pb-files", Static)
+        if not self._selected_package:
+            detail.update(
+                self._make_kv_grid(
+                    "Selection",
+                    [
+                        ("State", "No report selected"),
+                        ("Hint", "Move through the table to inspect a report."),
+                    ],
+                )
+            )
+            files_card.update(
+                self._make_kv_grid(
+                    "Files",
+                    [
+                        ("State", "No local files yet"),
+                        ("Hint", "Indexed reports appear on the left."),
+                    ],
+                )
+            )
+            return
+
+        package = next(
+            (pkg for pkg in self._packages if pkg["id"] == self._selected_package),
+            None,
+        )
+        rollup = self._package_rollups.get(self._selected_package, {})
+        title = (package or {}).get("title") or self._selected_package
+        detail.update(
+            self._make_kv_grid(
+                title,
+                [
+                    ("Status", self._package_status(self._selected_package)),
+                    ("Updated", fmt.ago((package or {}).get("metadata_modified"))),
+                    ("Files", fmt.count(int(rollup.get("total_files", 0) or 0))),
+                    ("Ready", fmt.count(int(rollup.get("complete_files", 0) or 0))),
+                    ("Queued", fmt.count(int(rollup.get("pending_files", 0) or 0))),
+                    ("Remote size", fmt.bytes_(int(rollup.get("remote_bytes", 0) or 0))),
+                    ("Local size", fmt.bytes_(int(rollup.get("local_bytes", 0) or 0))),
+                ],
+            )
+        )
+        local_files = preview.list_report_files(self.sync_root, self.group, self._selected_package)
+        if local_files:
+            sample = "\n".join(
+                f"[#ffffff]{path.name}[/]  [#8c8c94]{fmt.bytes_(path.stat().st_size)}[/]"
+                for path in local_files[:5]
+            )
+            if len(local_files) > 5:
+                sample += f"\n[#8c8c94]+{len(local_files) - 5} more[/]"
+            files_card.update(
+                self._make_kv_grid(
+                    "Local files",
+                    [
+                        ("Count", fmt.count(len(local_files))),
+                        ("Preview", sample),
+                    ],
+                )
+            )
+        else:
+            files_card.update(
+                self._make_kv_grid(
+                    "Local files",
+                    [
+                        ("Count", "0"),
+                        ("Hint", "Press Enter to queue this report for download."),
+                    ],
+                )
+            )
+
+    def _render_rows(self) -> None:
+        table = self.query_one("#pb-table", DataTable)
+        empty = self.query_one("#pb-empty", Static)
+        table.clear(columns=False)
+        rows = sorted(
+            self._packages,
+            key=lambda package: package.get("metadata_modified") or "",
+            reverse=True,
+        )
+        for package in rows:
+            rollup = self._package_rollups.get(package["id"], {})
+            table.add_row(
+                self._package_status(package["id"]),
+                package.get("title") or package["id"],
+                self._count_markup(int(rollup.get("total_files", 0) or 0)),
+                self._count_markup(int(rollup.get("complete_files", 0) or 0), color="#7aa2f7"),
+                self._count_markup(int(rollup.get("pending_files", 0) or 0), color="#e0af68"),
+                fmt.bytes_(int(rollup.get("remote_bytes", 0) or 0)),
+                fmt.bytes_(int(rollup.get("local_bytes", 0) or 0)),
+                fmt.ago(package.get("metadata_modified")),
+                key=package["id"],
+            )
+        if rows:
+            empty.update("")
+            row_names = {row["id"] for row in rows}
+            if self._selected_package not in row_names:
+                self._selected_package = rows[0]["id"]
+            try:
+                table.move_cursor(row=table.get_row_index(self._selected_package))
+            except Exception:
+                pass
+        else:
+            self._selected_package = None
+            empty.update("[#8c8c94]No indexed reports yet. Refresh to pull package metadata from CKAN.[/]")
+        self._render_summary()
+        self._render_detail()
+
+    def _move_to_package(self, package_id: str) -> None:
+        table = self.query_one("#pb-table", DataTable)
+        try:
+            table.move_cursor(row=table.get_row_index(package_id))
+            self._selected_package = package_id
+        except Exception:
+            return
+        self._render_detail()
+
+    async def _load_packages(self, *, index_if_empty: bool = False, force_scan: bool = False) -> None:
+        self._set_status("[#e0af68]Loading collection state…[/]", active=True)
+        packages = await self.store.list_all_packages(self.group)
+        should_scan = force_scan or (index_if_empty and not packages)
+        if should_scan:
+            self._set_status("[#e0af68]Indexing collection from CKAN…[/]", active=True)
+            try:
+                async with self.client as _:
+                    await self.engine.scan(self.group)
+            except Exception as exc:
+                self._set_status(
+                    f"[#f7768e]Index refresh failed: {exc}[/]",
+                    active=False,
+                )
+            packages = await self.store.list_all_packages(self.group)
+        self._packages = packages
+        self._package_rollups = await self.store.list_package_rollups(self.group)
+        self._local_rollups = await self.store.list_group_rollups()
+        self._render_rows()
+
+    async def action_refresh_index(self) -> None:
+        sounds.play("click")
+        self._load_task = self.run_worker(
+            self._load_packages(force_scan=True),
+            exclusive=True,
+            group=f"collection-load-{self.group}",
+        )
+
+    async def action_toggle_follow(self) -> None:
+        followed = list(self.cfg.followed_types)
+        if self.group in followed:
+            followed.remove(self.group)
+            message = f"unfollowed {self.group}"
+        else:
+            followed.append(self.group)
+            message = f"following {self.group}"
+        self.cfg = replace(self.cfg, followed_types=followed)
+        save_config(self.cfg)
+        self._render_summary()
+        self._set_status(f"[#7aa2f7]{message}[/]", active=False)
+
+    async def action_download_selected(self) -> None:
+        if not self._selected_package:
+            self._set_status("[#e0af68]Pick a report first[/]", active=False)
+            return
+        self._download_task = self.run_worker(
+            self._run_package_download(self._selected_package),
+            exclusive=True,
+            group=f"package-download-{self.group}",
+        )
+
+    async def _run_package_download(self, package_id: str) -> None:
+        package = next((pkg for pkg in self._packages if pkg["id"] == package_id), None)
+        label = (package or {}).get("title") or package_id
+        try:
+            async with self.client as _:
+                plan = await self.engine.plan(self.group, {"package_id": package_id})
+        except Exception as exc:
+            self._row_state[package_id] = "[#f7768e]plan failed[/]"
+            self._render_rows()
+            self._set_status(f"[#f7768e]{exc}[/]", active=False)
+            return
+
+        if plan.files == 0:
+            self._row_state[package_id] = "[#9ece6a]up to date[/]"
+            self._render_rows()
+            self._set_status("[#9ece6a]This report is already up to date[/]", active=False)
+            return
+
+        state = {"done": 0, "total": max(plan.files, 1), "bytes_done": 0, "cur_done": 0, "cur_total": 0}
+
+        def _notify(status: str, *, active: bool, progress_done: int | None = None) -> None:
+            if isinstance(self.app, GsqSyncApp):
+                self.app.set_live_download(
+                    self.group,
+                    scope=label,
+                    status=status,
+                    progress=progress_done if progress_done is not None else state["done"],
+                    total=state["total"],
+                    remote_bytes=int(self._group_rollup().get("remote_bytes", 0) or 0),
+                    local_bytes=int(self._group_rollup().get("local_bytes", 0) or 0),
+                )
+            self._set_status(
+                status,
+                active=active,
+                progress_total=state["total"],
+                progress_done=state["done"] if progress_done is None else progress_done,
+            )
+
+        def on_event(ev: Event) -> None:
+            if ev.kind == "file_started":
+                self._row_state[package_id] = "[#e0af68]starting[/]"
+                _notify(f"[#e0af68]Downloading {label}…[/]", active=True)
+            elif ev.kind == "file_progress":
+                state["cur_done"] = int(ev.payload.get("done", 0) or 0)
+                state["cur_total"] = int(ev.payload.get("total", 0) or 0)
+                pct = int(state["cur_done"] * 100 / max(state["cur_total"], 1))
+                self._row_state[package_id] = f"[#7aa2f7]{pct:>3}%[/]"
+                _notify(
+                    f"[#7aa2f7]Downloading {label} · {pct}%[/]",
+                    active=True,
+                )
+            elif ev.kind == "file_complete":
+                state["done"] += 1
+                state["bytes_done"] += int(ev.payload.get("bytes", 0) or 0)
+                self._row_state[package_id] = f"[#7aa2f7]{state['done']}/{state['total']} files[/]"
+                _notify(
+                    f"[#7aa2f7]Downloaded {state['done']} of {state['total']} files[/]",
+                    active=True,
+                    progress_done=state["done"],
+                )
+            elif ev.kind == "file_error":
+                self._row_state[package_id] = "[#f7768e]error[/]"
+                _notify(
+                    f"[#f7768e]{ev.payload.get('name', 'file')} failed[/]",
+                    active=False,
+                )
+            elif ev.kind == "batch_complete":
+                self._row_state.pop(package_id, None)
+                _notify(
+                    f"[#9ece6a]{label} downloaded[/]",
+                    active=False,
+                    progress_done=state["total"],
+                )
+
+            self._render_rows()
+
+        try:
+            async with self.client as _:
+                await self.engine.run(self.group, {"package_id": package_id}, on_event)
+        except Exception as exc:
+            self._row_state[package_id] = "[#f7768e]failed[/]"
+            self._render_rows()
+            self._set_status(f"[#f7768e]{exc}[/]", active=False)
+        finally:
+            self._package_rollups = await self.store.list_package_rollups(self.group)
+            self._local_rollups = await self.store.list_group_rollups()
+            self._render_rows()
+            if isinstance(self.app, GsqSyncApp):
+                self.app.clear_live_download(self.group)
+
+    def on_data_table_row_highlighted(self, ev: DataTable.RowHighlighted) -> None:
+        self._selected_package = ev.row_key.value if ev.row_key else None
+        self._render_detail()
 
 
 class PreflightModal(ModalScreen[Path | None]):
     """Returns the confirmed target path, or None if cancelled."""
     DEFAULT_CSS = """
-    PreflightModal { align: center middle; background: rgba(0,0,0,0.7); }
-    #box { width: 78; padding: 1 2; background: #eff1f5; border: tall #1e66f5; }
-    #title { text-style: bold; color: #1e66f5; padding-bottom: 1; }
-    #body { padding: 1 0; }
+    PreflightModal { align: center middle; background: rgba(0,0,0,0.8); }
+    #box {
+        width: 80; padding: 1 2;
+        background: $surface; border: round $primary;
+    }
+    #title {
+        text-style: bold; color: $primary; padding-bottom: 1;
+    }
+    #body { padding: 1 0; color: $foreground; }
     .row { padding: 0 1; }
-    .warn { color: #d20f39; text-style: bold; }
-    .ok { color: #40a02b; }
-    #path-input { margin: 0 1; }
+    .warn { color: $error; text-style: bold; }
+    .ok { color: $success; }
+    #path-input {
+        margin: 0 1; background: $panel; color: $foreground;
+    }
     #actions { padding-top: 1; }
+    Button { background: $panel; color: $foreground; }
+    Button.-primary { background: $primary; color: $surface; text-style: bold; }
     """
 
     def __init__(self, plan_data: dict, default_path: Path) -> None:
@@ -114,16 +639,16 @@ class PreflightModal(ModalScreen[Path | None]):
                 existing = existing.parent
             free = shutil.disk_usage(existing).free
         except Exception as e:
-            line.update(f"[#d20f39]  ✗ can't check disk: {e}[/]")
+            line.update(f"[#f7768e]  ✗ can't check disk: {e}[/]")
             return
         need = self.plan["bytes"]
         ok = free >= int(need * 1.1)
         short = max(0, need - free)
         msg = f"  Free     {fmt.bytes_(free)}"
         if ok:
-            line.update(f"[#40a02b]{msg}  ✓[/]")
+            line.update(f"[#9ece6a]{msg}  ✓[/]")
         else:
-            line.update(f"[#d20f39]{msg}  ⚠ short by {fmt.bytes_(short)}[/]")
+            line.update(f"[#f7768e]{msg}  ⚠ short by {fmt.bytes_(short)}[/]")
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
         sounds.play("click")
@@ -132,62 +657,434 @@ class PreflightModal(ModalScreen[Path | None]):
             try:
                 path.mkdir(parents=True, exist_ok=True)
             except Exception as e:
-                self.query_one("#disk-line", Static).update(f"[#d20f39]  can't create: {e}[/]")
+                self.query_one("#disk-line", Static).update(f"[#f7768e]  can't create: {e}[/]")
                 return
             self.dismiss(path)
         else:
             self.dismiss(None)
 
 
-class StatsPanel(Static):
-    """Lifetime totals strip shown at the top of the home screen."""
+def _plain_len(markup: str) -> int:
+    """Length of a markup string with tags stripped."""
+    import re
+    return len(re.sub(r"\[/?[^\]]*\]", "", markup))
+
+
+class TitleBar(Static):
+    """One-line dark bar docked at top — everything the user needs at a glance.
+
+    Layout:  gsq-sync 0.1.0  ~/sync-root    [stats] · [task] · user@host
+    """
     stats: reactive[Stats | None] = reactive(None)
-    config: reactive[Config | None] = reactive(None)
+    tasks: reactive[dict[str, str]] = reactive({}, init=False)
+
+    def __init__(self, sync_root: str) -> None:
+        super().__init__(id="titlebar")
+        self._sync_root = sync_root
+        self._user_host = self._ident()
+
+    @staticmethod
+    def _ident() -> str:
+        import getpass, socket
+        try:
+            host = socket.gethostname().split(".")[0]
+        except Exception:
+            host = "localhost"
+        return f"{getpass.getuser()}@{host}"
+
+    def _shorten_path(self, p: str) -> str:
+        from os.path import expanduser
+        home = expanduser("~")
+        return p.replace(home, "~") if p.startswith(home) else p
 
     def render(self) -> str:
-        s, c = self.stats, self.config
-        if s is None or c is None:
+        left = (
+            f" [bold #bb9af7]◆ gsq-sync[/] "
+            f"[#bb9af7]0.1.0[/]  "
+            f"[#4a4a52]│[/]  "
+            f"[#8c8c94]{self._shorten_path(self._sync_root)}[/]"
+        )
+
+        bits: list[str] = []
+        s = self.stats
+        if s:
+            t = s.totals or {}
+            synced = t.get("reports_synced", 0)
+            known = t.get("reports_known", 0)
+            bits.append(
+                f"[bold #7aa2f7]{fmt.count(synced)}[/]"
+                f"[#8c8c94]/[/][#ffffff]{fmt.count(known)}[/] "
+                f"[#8c8c94]reports[/]"
+            )
+            bits.append(
+                f"[#ffffff]{fmt.bytes_(t.get('bytes_synced', 0))}[/]"
+            )
+
+        if self.tasks:
+            labels = list(self.tasks.values())
+            head = labels[0]
+            extra = f" [#bb9af7]+{len(labels) - 1}[/]" if len(labels) > 1 else ""
+            bits.append(f"[bold #bb9af7]⟳[/] [#ffffff]{head}[/]{extra}")
+        else:
+            bits.append("[#8c8c94]◌ idle[/]")
+
+        bits.append(f"[#bb9af7]{self._user_host}[/]")
+        right = "  [#4a4a52]│[/]  ".join(bits) + " "
+
+        pad = max(1, self.size.width - _plain_len(left) - _plain_len(right))
+        return f"{left}{' ' * pad}{right}"
+
+
+class ActivityLine(Static):
+    """Single-line most-recent activity display, above the footer."""
+    message: reactive[str] = reactive("", init=False)
+    tasks: reactive[dict[str, str]] = reactive({}, init=False)
+    context: reactive[str] = reactive("", init=False)
+
+    _SPINNER = ("-", "\\", "|", "/")
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self._frame = 0
+        self._timer = None
+
+    def on_mount(self) -> None:
+        self._timer = self.set_interval(0.12, self._tick)
+
+    def on_unmount(self) -> None:
+        try:
+            if self._timer is not None:
+                self._timer.stop()
+        except Exception:
+            pass
+
+    def _tick(self) -> None:
+        if self.tasks:
+            self._frame = (self._frame + 1) % len(self._SPINNER)
+            self.refresh()
+
+    def render(self) -> str:
+        parts: list[str] = []
+        if self.message:
+            parts.append(f"[bold #bb9af7]▸[/] {self.message}")
+        if self.tasks:
+            spin = self._SPINNER[self._frame % len(self._SPINNER)]
+            labels = list(self.tasks.values())[:2]
+            if len(self.tasks) > 2:
+                labels.append(f"+{len(self.tasks) - 2} more")
+            task_markup = "  ".join(f"[bold #bb9af7]{spin}[/] [#ffffff]{label}[/]" for label in labels)
+            parts.append(task_markup)
+        if self.context:
+            parts.append(self.context)
+        if not parts:
             return ""
-        t = s.totals or {}
-        known = t.get("reports_known", 0)
-        synced = t.get("reports_synced", 0)
-        bar = fmt.progress_bar(synced, max(known, 1), width=18)
-        return (
-            f"[bold #4c4f69]Lifetime[/]  "
-            f"reports [bold]{fmt.count(synced)}[/]/{fmt.count(known)}  "
-            f"[#1e66f5]{bar}[/]  "
-            f"files [bold]{fmt.count(t.get('files_synced', 0))}[/]  "
-            f"bytes [bold]{fmt.bytes_(t.get('bytes_synced', 0))}[/]  "
-            f"errors [#d20f39]{t.get('errors', 0)}[/]  "
-            f"last sync {fmt.ago(s.last_sync_at or None)}  "
-            f"scan {fmt.ago(s.last_scan_at or None)}"
+        return "  [#4a4a52]│[/]  ".join(f" {part}" if index == 0 else part for index, part in enumerate(parts))
+
+
+
+
+class DownloadsScreen(Screen):
+    """Global queue and live download view."""
+
+    BINDINGS = [
+        Binding("left", "app.pop_screen", "back", priority=True),
+        Binding("escape", "app.pop_screen", "back", show=False, priority=True),
+        Binding("q", "app.pop_screen", "back", show=False, priority=True),
+        Binding("right", "open_selected", "details", priority=True),
+        Binding("r", "refresh_now", "refresh", priority=True),
+    ]
+
+    DEFAULT_CSS = """
+    DownloadsScreen { background: $background; }
+    #dl-title {
+        background: $surface;
+        color: $foreground;
+        padding: 0 2;
+        text-style: bold;
+        height: 1;
+    }
+    #dl-summary {
+        background: $surface;
+        color: $foreground;
+        padding: 1 2;
+        height: auto;
+    }
+    #dl-body {
+        height: 1fr;
+        padding: 0 2 1 2;
+    }
+    #dl-table-wrap {
+        background: $surface;
+        border: round $panel;
+        padding: 1 1 0 1;
+    }
+    #dl-table {
+        height: 1fr;
+        background: $background;
+    }
+    Footer {
+        background: $surface;
+        color: $foreground;
+    }
+    DataTable { background: $background; }
+    DataTable > .datatable--cursor        { background: $primary;   color: $surface; text-style: bold; }
+    DataTable > .datatable--cursor-fixed  { background: $primary;   color: $surface; }
+    DataTable > .datatable--hover         { background: $panel; }
+    DataTable > .datatable--header        { background: $surface;   color: $secondary; text-style: bold; }
+    DataTable > .datatable--odd-row       { background: $background; }
+    DataTable > .datatable--even-row      { background: $panel; }
+    """
+
+    def __init__(self, cfg: Config, store: Store, client: CkanClient) -> None:
+        super().__init__()
+        self.cfg = cfg
+        self.store = store
+        self.client = client
+        self._timer = None
+        self._title_map: dict[str, str] = {}
+
+    def compose(self) -> ComposeResult:
+        yield Static("  Downloads and Queue    [dim](left back · right details)[/]", id="dl-title")
+        yield Static(id="dl-summary")
+        with Vertical(id="dl-body"):
+            with Vertical(id="dl-table-wrap"):
+                yield DataTable(id="dl-table", cursor_type="row", zebra_stripes=True)
+        yield Footer()
+
+    async def on_mount(self) -> None:
+        table = self.query_one("#dl-table", DataTable)
+        table.add_column("Type", key="type")
+        table.add_column("Active", key="active", width=22)
+        table.add_column("Queue", key="queued", width=8)
+        table.add_column("Ready", key="ready", width=8)
+        table.add_column("Remote", key="remote", width=10)
+        table.add_column("Local", key="local", width=10)
+        table.focus()
+        self._timer = self.set_interval(0.6, lambda: asyncio.create_task(self._refresh()))
+        await self._refresh()
+
+    def on_unmount(self) -> None:
+        try:
+            if self._timer is not None:
+                self._timer.stop()
+        except Exception:
+            pass
+
+    def _make_kv_grid(self, rows: list[tuple[str, str]]) -> Table:
+        grid = Table.grid(expand=True, padding=(0, 2))
+        grid.add_column(style="#8c8c94", width=14, no_wrap=True)
+        grid.add_column(style="#ffffff", ratio=1)
+        for label, value in rows:
+            grid.add_row(Text.from_markup(label), Text.from_markup(value))
+        return grid
+
+    def _cursor_group(self) -> str | None:
+        try:
+            table = self.query_one("#dl-table", DataTable)
+            row_key, _ = table.coordinate_to_cell_key(table.cursor_coordinate)
+            return row_key.value
+        except Exception:
+            return None
+
+    async def _refresh(self) -> None:
+        rollups = await self.store.list_group_rollups()
+        types = await self.store.list_report_types()
+        self._title_map = {item["name"]: item.get("title") or item["name"] for item in types}
+        live = self.app.live_downloads if isinstance(self.app, GsqSyncApp) else {}
+
+        total_queued = sum(int(row.get("pending_files", 0) or 0) for row in rollups.values())
+        total_ready = sum(int(row.get("complete_files", 0) or 0) for row in rollups.values())
+        total_remote = sum(int(row.get("remote_bytes", 0) or 0) for row in rollups.values())
+        total_local = sum(int(row.get("local_bytes", 0) or 0) for row in rollups.values())
+        self.query_one("#dl-summary", Static).update(
+            self._make_kv_grid(
+                [
+                    ("Active tasks", fmt.count(len(live))),
+                    ("Queued files", fmt.count(total_queued)),
+                    ("Ready files", fmt.count(total_ready)),
+                    ("Remote size", fmt.bytes_(total_remote)),
+                    ("Local size", fmt.bytes_(total_local)),
+                ]
+            )
+        )
+
+        table = self.query_one("#dl-table", DataTable)
+        previous = self._cursor_group()
+        table.clear(columns=False)
+        groups = sorted(
+            set(rollups) | set(live),
+            key=lambda group: (
+                0 if group in live else 1,
+                -int(rollups.get(group, {}).get("pending_files", 0) or 0),
+                self._title_map.get(group, group).lower(),
+            ),
+        )
+        for group in groups:
+            rollup = rollups.get(group, {})
+            active = live.get(group, {})
+            table.add_row(
+                self._title_map.get(group, group),
+                active.get("status", "[#8c8c94]idle[/]"),
+                fmt.count(int(rollup.get("pending_files", 0) or 0)).rjust(6),
+                fmt.count(int(rollup.get("complete_files", 0) or 0)).rjust(6),
+                fmt.bytes_(int(rollup.get("remote_bytes", 0) or 0)),
+                fmt.bytes_(int(rollup.get("local_bytes", 0) or 0)),
+                key=group,
+            )
+        if groups:
+            try:
+                table.move_cursor(row=table.get_row_index(previous if previous in set(groups) else groups[0]))
+            except Exception:
+                pass
+
+    async def action_refresh_now(self) -> None:
+        await self._refresh()
+
+    def action_open_selected(self) -> None:
+        group = self._cursor_group()
+        if not group:
+            return
+        self.app.push_screen(
+            PreviewBrowserScreen(
+                sync_root=self.cfg.sync_root,
+                cfg=self.cfg,
+                store=self.store,
+                client=self.client,
+                group=group,
+                group_title=self._title_map.get(group, group),
+            )
         )
 
 
 class HomeScreen(Screen):
+    # Bindings use priority=True so they still fire when DataTable has focus.
     BINDINGS = [
-        Binding("s", "start", "sync"),
-        Binding("r", "rescan", "rescan"),
-        Binding("f", "follow", "follow"),
-        Binding("slash", "search", "/ search"),
-        Binding("question_mark", "search_all", "? search all"),
-        Binding("enter", "open_preview", "preview"),
-        Binding("q", "quit", "quit"),
+        Binding("enter",  "start",        "download",    priority=True),
+        Binding("r",      "rescan",       "refresh",     priority=True),
+        Binding("space",  "follow",       "follow",      priority=True),
+        Binding("slash",  "search",       "filter",      priority=True),
+        Binding("right",  "open_preview", "details",     priority=True),
+        Binding("escape", "clear_filter", "clear",       priority=True, show=False),
     ]
     DEFAULT_CSS = """
-    HomeScreen { background: #eff1f5; }
-    #motd { color: #4c4f69; text-style: italic; padding: 0 1; height: 1; }
-    #stats { padding: 0 1; height: 1; }
-    #types { width: 32; border: solid #ccd0da; padding: 0 1; }
-    #centre { width: 1fr; padding: 0 1; }
-    #active { border: solid #ccd0da; padding: 0 1; height: 6; }
-    #preview-pane { width: 48; border: solid #ccd0da; padding: 0 1; }
-    #file-select { margin-bottom: 1; }
-    #preview-md { height: 1fr; }
-    #log { border: solid #ccd0da; height: 8; }
-    .header { color: #1e66f5; text-style: bold; padding: 0 1; }
-    DataTable > .datatable--cursor { background: #bcc0cc; color: #4c4f69; }
-    Button { margin: 0 1; }
+    HomeScreen { background: $background; }
+
+    #titlebar {
+        dock: top; height: 1;
+        background: $surface; color: $foreground;
+    }
+
+    #home-body {
+        height: 1fr;
+        padding: 1 2 0 2;
+    }
+
+    #table-pane {
+        width: 1fr;
+        min-width: 60;
+        padding: 1 1 0 1;
+        border: round $panel;
+        background: $surface;
+    }
+
+    #detail-pane {
+        width: 34;
+        min-width: 30;
+        margin-left: 1;
+    }
+
+    #table-kicker {
+        color: $secondary;
+        text-style: bold;
+    }
+
+    #table-subtitle {
+        color: $text-muted;
+        padding-bottom: 1;
+    }
+    #table-filter {
+        display: none;
+        margin: 0 0 1 0;
+        background: $panel;
+        color: $foreground;
+        border: round $accent;
+    }
+    #table-filter.visible {
+        display: block;
+    }
+    #catalogue-live {
+        height: auto;
+        padding-bottom: 1;
+    }
+    #catalogue-loading {
+        width: 2;
+        color: $secondary;
+        margin-right: 1;
+    }
+    #catalogue-live-label {
+        width: 1fr;
+        color: $text-muted;
+    }
+
+    .card {
+        padding: 1 2;
+        border: round $panel;
+        background: $surface;
+    }
+
+    #catalogue-card {
+        height: auto;
+        margin-bottom: 1;
+    }
+
+    #detail-card {
+        height: auto;
+        margin-bottom: 1;
+    }
+
+    #activity {
+        dock: bottom; height: 1;
+        background: $background; color: $foreground; padding: 0 2;
+    }
+
+    Footer {
+        background: $surface; color: $foreground;
+    }
+    Footer > .footer--key {
+        color: $primary; text-style: bold;
+        background: $surface;
+    }
+    Footer > .footer--description {
+        color: $foreground;
+        background: $surface;
+    }
+    Footer > .footer--highlight {
+        background: $primary; color: $surface;
+    }
+    Footer > .footer--highlight-key {
+        background: $primary; color: $surface; text-style: bold;
+    }
+
+    #types-table {
+        height: 1fr;
+        background: $background;
+        padding: 0;
+        scrollbar-size-vertical: 1;
+        scrollbar-background: $background;
+        scrollbar-background-hover: $background;
+        scrollbar-background-active: $background;
+        scrollbar-color: $primary-darken-3;
+        scrollbar-color-hover: $primary-darken-2;
+        scrollbar-color-active: $primary;
+    }
+
+    DataTable { background: $background; }
+    DataTable > .datatable--cursor        { background: $primary;   color: $surface; text-style: bold; }
+    DataTable > .datatable--cursor-fixed  { background: $primary;   color: $surface; }
+    DataTable > .datatable--hover         { background: $panel; }
+    DataTable > .datatable--header        { background: $surface;   color: $secondary; text-style: bold; }
+    DataTable > .datatable--odd-row       { background: $background; }
+    DataTable > .datatable--even-row      { background: $panel; }
     """
 
     def __init__(self, cfg: Config, stats: Stats, store: Store, client: CkanClient):
@@ -198,216 +1095,679 @@ class HomeScreen(Screen):
         self.client = client
         self.engine = SyncEngine(cfg, store, client)
         self._groups: list[dict[str, Any]] = []
+        self._local_rollups: dict[str, dict[str, Any]] = {}
         self._selected_group: str | None = None
-        self._active_task: asyncio.Task | None = None
+        self._active_task: Any = None
+        self._refresh_task: Any = None
+        self._catalogue_status = "[#8c8c94]Starting up…[/]"
+        self._filter_query = ""
+        self._recent_groups: list[str] = []
+        self._recent_group_counts: dict[str, int] = {}
+        self._recent_more_count = 0
+
+    def _say(self, msg: str) -> None:
+        try:
+            self.query_one("#activity", ActivityLine).message = msg
+        except Exception:
+            pass
+
+    def _begin_task(self, key: str, label: str) -> None:
+        new_tasks: dict[str, str] | None = None
+        try:
+            tb = self.query_one("#titlebar", TitleBar)
+        except Exception:
+            tb = None
+        if tb is not None:
+            new_tasks = {**tb.tasks, key: label}
+            tb.tasks = new_tasks
+        try:
+            activity = self.query_one("#activity", ActivityLine)
+            activity.tasks = new_tasks or {**activity.tasks, key: label}
+        except Exception:
+            pass
+
+    def _end_task(self, key: str) -> None:
+        new: dict[str, str] | None = None
+        try:
+            tb = self.query_one("#titlebar", TitleBar)
+        except Exception:
+            tb = None
+        if tb is not None and key in tb.tasks:
+            new = dict(tb.tasks)
+            new.pop(key, None)
+            tb.tasks = new
+        try:
+            activity = self.query_one("#activity", ActivityLine)
+            current = dict(activity.tasks)
+            current.pop(key, None)
+            activity.tasks = current if new is None else new
+        except Exception:
+            pass
+
+    def _count_markup(self, value: int, *, width: int = 7, color: str = "#ffffff") -> str:
+        return f"[{color}]{fmt.count(value).rjust(width)}[/]"
+
+    def _group_meta(self, group_name: str | None) -> dict[str, Any] | None:
+        if not group_name:
+            return None
+        return next((g for g in self._groups if g["name"] == group_name), None)
+
+    def _status_for_group(self, group_name: str) -> str:
+        local = self._local_rollups.get(group_name, {})
+        pending = int(local.get("pending_files", 0) or 0)
+        complete = int(local.get("complete_files", 0) or 0)
+        if isinstance(self.app, GsqSyncApp):
+            live = self.app.live_downloads.get(group_name)
+            if live:
+                return live.get("status", "[#7aa2f7]active[/]")
+        if pending:
+            return f"[#e0af68]{fmt.count(pending)} queued[/]"
+        if complete:
+            return f"[#9ece6a]{fmt.count(complete)} ready[/]"
+        return "[#8c8c94]catalogue only[/]"
+
+    def _mode_for_group(self, group_name: str) -> str:
+        if group_name in self.cfg.followed_types:
+            return "[#7aa2f7]auto[/]"
+        return "[#8c8c94]manual[/]"
+
+    def _make_kv_grid(self, title: str, rows: list[tuple[str, str]]) -> Table:
+        grid = Table.grid(expand=True, padding=(0, 1))
+        grid.title = f"[bold #7aa2f7]{title}[/]"
+        grid.add_column(style="#8c8c94", width=14, no_wrap=True)
+        grid.add_column(style="#ffffff", ratio=1)
+        for label, value in rows:
+            grid.add_row(Text.from_markup(label), Text.from_markup(value))
+        return grid
+
+    def _render_table_subtitle(self) -> None:
+        try:
+            subtitle = self.query_one("#table-subtitle", Static)
+        except Exception:
+            return
+        if self._filter_query:
+            subtitle.update(
+                f"Filtering catalogue for [#7aa2f7]{self._filter_query}[/]. "
+                "Press Esc to clear and return to the full list."
+            )
+            return
+        if self._recent_groups:
+            recent_label = (
+                f"{len(self._recent_groups)} updated this week pinned first"
+                f"{f' (+{self._recent_more_count} more)' if self._recent_more_count else ''}."
+            )
+        else:
+            recent_label = "Recent CKAN updates will pin here after refresh."
+        subtitle.update(
+            f"{recent_label} Space follows, Enter downloads, Right opens collection details."
+        )
+
+    def _render_catalogue_card(self) -> None:
+        try:
+            card = self.query_one("#catalogue-card", Static)
+        except Exception:
+            return
+
+        total_packages = sum(int(row.get("packages", 0) or 0) for row in self._local_rollups.values())
+        total_ready = sum(int(row.get("complete_files", 0) or 0) for row in self._local_rollups.values())
+        total_queued = sum(int(row.get("pending_files", 0) or 0) for row in self._local_rollups.values())
+
+        card.update(
+            self._make_kv_grid(
+                "Catalogue",
+                [
+                    ("Catalogue cache", f"{fmt.count(len(self._groups))} report types"),
+                    ("CKAN", self._catalogue_status),
+                    (
+                        "Recent week",
+                        (
+                            f"{fmt.count(len(self._recent_groups))} pinned"
+                            f"{f' (+{self._recent_more_count} more)' if self._recent_more_count else ''}"
+                        ),
+                    ),
+                    ("Local index", f"{fmt.count(total_packages)} packages"),
+                    ("Ready files", fmt.count(total_ready)),
+                    ("Queued files", fmt.count(total_queued)),
+                ],
+            )
+        )
+
+    def _render_catalogue_live(self, status: str, active: bool) -> None:
+        try:
+            label = self.query_one("#catalogue-live-label", Static)
+            spinner = self.query_one("#catalogue-loading", LoadingIndicator)
+        except Exception:
+            return
+        label.update(status)
+        spinner.display = active
+
+    def _render_detail_card(self) -> None:
+        card = self.query_one("#detail-card", Static)
+        meta = self._group_meta(self._selected_group)
+        if meta is None:
+            card.update(
+                self._make_kv_grid(
+                    "Selection",
+                    [
+                        ("State", "No type selected"),
+                        ("Hint", "Move through the table to inspect a report type."),
+                    ],
+                )
+            )
+            return
+
+        local = self._local_rollups.get(meta["name"], {})
+        remote_bytes = int(local.get("remote_bytes", 0) or 0)
+        local_bytes = int(local.get("local_bytes", 0) or 0)
+        follow_state = (
+            "[#7aa2f7]followed[/]"
+            if meta["name"] in self.cfg.followed_types
+            else "[#8c8c94]manual only[/]"
+        )
+        last_scan = local.get("last_scan")
+        card.update(
+            self._make_kv_grid(
+                meta.get("title") or meta["name"],
+                [
+                    ("Mode", follow_state),
+                    ("Slug", meta["name"]),
+                    ("Catalogue reports", fmt.count(int(meta.get("package_count", 0) or 0))),
+                    ("Local packages", fmt.count(int(local.get("packages", 0) or 0))),
+                    ("Remote size", fmt.bytes_(remote_bytes)),
+                    ("Local size", fmt.bytes_(local_bytes)),
+                    ("Ready files", fmt.count(int(local.get("complete_files", 0) or 0))),
+                    ("Queued files", fmt.count(int(local.get("pending_files", 0) or 0))),
+                    (
+                        "Recent week",
+                        (
+                            f"[#7aa2f7]{fmt.count(self._recent_group_counts.get(meta['name'], 0))} changed[/]"
+                            if meta["name"] in self._recent_groups
+                            else "[#8c8c94]not pinned[/]"
+                        ),
+                    ),
+                    ("Last refresh", fmt.ago(last_scan) if last_scan else "never"),
+                ],
+            )
+        )
+
+    def _render_selection_context(self) -> None:
+        try:
+            activity = self.query_one("#activity", ActivityLine)
+        except Exception:
+            return
+        meta = self._group_meta(self._selected_group)
+        if meta is None:
+            activity.context = ""
+            return
+        local = self._local_rollups.get(meta["name"], {})
+        activity.context = (
+            f"[#8c8c94]{meta.get('title') or meta['name']}[/]  "
+            f"[#4a4a52]•[/]  mode {self._mode_for_group(meta['name'])}  "
+            f"[#4a4a52]•[/]  remote [#ffffff]{fmt.bytes_(int(local.get('remote_bytes', 0) or 0))}[/]  "
+            f"[#4a4a52]•[/]  local [#ffffff]{fmt.bytes_(int(local.get('local_bytes', 0) or 0))}[/]"
+        )
 
     def compose(self) -> ComposeResult:
-        yield Header(show_clock=True)
-        yield Static(f"[#4c4f69]{motds.pick()}[/]", id="motd")
-        panel = StatsPanel(id="stats")
-        panel.stats = self.stats
-        panel.config = self.cfg
-        yield panel
-        with Horizontal():
-            with Vertical(id="types"):
-                yield Label("Report types", classes="header")
+        tb = TitleBar(str(self.cfg.sync_root))
+        tb.stats = self.stats
+        yield tb
+        with Horizontal(id="home-body"):
+            with Vertical(id="table-pane"):
+                yield Static("Report Catalogue", id="table-kicker")
+                yield Static(id="table-subtitle")
+                yield Input(
+                    placeholder="Filter report types by title or slug…",
+                    id="table-filter",
+                )
+                with Horizontal(id="catalogue-live"):
+                    yield LoadingIndicator(id="catalogue-loading")
+                    yield Static(id="catalogue-live-label")
                 yield DataTable(id="types-table", cursor_type="row", zebra_stripes=True)
-            with Vertical(id="centre"):
-                with Vertical(id="active"):
-                    yield Label("Active batch", classes="header")
-                    yield Label("idle", id="active-summary")
-                    yield ProgressBar(id="active-bar", show_eta=True, show_percentage=True)
-                yield Label("Live log", classes="header")
-                yield RichLog(id="log", wrap=False, highlight=True, markup=True)
-            with Vertical(id="preview-pane"):
-                yield Label("Preview", classes="header")
-                yield Select([("— no files —", None)], id="file-select", prompt="file…")
-                yield Markdown("_select a report to preview_", id="preview-md")
+            with Vertical(id="detail-pane"):
+                yield Static(id="catalogue-card", classes="card")
+                yield Static(id="detail-card", classes="card")
+        yield ActivityLine(id="activity")
         yield Footer()
 
     async def on_mount(self) -> None:
         sounds.play("startup")
         table = self.query_one("#types-table", DataTable)
-        table.add_columns("", "type", "count", "★new")
-        self.query_one("#log", RichLog).write(
-            f"[#40a02b]{voice.glyph('ok')}[/] ready. {motds.pick()}"
+        table.add_column("", key="follow", width=3)
+        table.add_column("Mode", key="mode", width=7)
+        table.add_column("Type", key="type")
+        table.add_column("Reports", key="count", width=8)
+        table.add_column("Ready", key="ready", width=8)
+        table.add_column("Queued", key="queued", width=8)
+        table.add_column("Remote", key="remote", width=10)
+        table.add_column("Local", key="local", width=10)
+        table.add_column("Status", key="status", width=20)
+        self._say(
+            f"[#9ece6a]{voice.glyph('ok')}[/] ready. {motds.pick()}"
         )
-        asyncio.create_task(self._load_groups())
+        table.focus()
+        self._render_table_subtitle()
+        self.query_one("#detail-card", Static).update(
+            "[bold #7aa2f7]Loading local index…[/]\n\n[#8c8c94]Gathering cached report types and local sync state.[/]"
+        )
+        self._render_catalogue_live("[#e0af68]Loading cached catalogue and local index…[/]", True)
+        self._render_catalogue_card()
+        await self._load_local_rollups()
+        await self._load_cached_types()
+        self.call_after_refresh(self._resize_columns)
+        self._refresh_task = self.run_worker(
+            self._refresh_types_from_ckan(),
+            exclusive=True,
+            group="catalogue-refresh",
+        )
 
-    async def _load_groups(self) -> None:
-        table = self.query_one("#types-table", DataTable)
-        log = self.query_one("#log", RichLog)
+    async def on_unmount(self) -> None:
+        for task in (self._refresh_task, self._active_task):
+            try:
+                if task is not None:
+                    task.cancel()
+            except Exception:
+                pass
+
+    def on_resize(self, _) -> None:
+        self.call_after_refresh(self._resize_columns)
+
+    def _resize_columns(self) -> None:
         try:
-            async with self.client as c:
-                groups = await c.list_groups()
-        except Exception as e:
-            log.write(f"[#d20f39]{voice.glyph('err')}[/] {voice.say('error', 'network_down')}  ({e})")
-            sounds.play("error")
+            table = self.query_one("#types-table", DataTable)
+        except Exception:
             return
-        self._groups = groups
-        for g in groups:
-            followed = "▣" if g.get("name") in self.cfg.followed_types else "☐"
-            table.add_row(followed, g.get("title") or g.get("name"),
-                          fmt.count(g.get("package_count", 0)), "",
-                          key=g.get("name"))
-        log.write(f"[#1e66f5]{voice.glyph('new')}[/] loaded {len(groups)} report types")
-        sounds.play("scan_done")
+        width_map = {
+            "follow": 3,
+            "mode": 7,
+            "count": 8,
+            "ready": 8,
+            "queued": 8,
+            "remote": 10,
+            "local": 10,
+            "status": 20,
+        }
+        table_width = table.size.width or max(self.size.width - 42, 60)
+        padding_budget = len(table.ordered_columns) * 2 + 4
+        type_width = max(26, table_width - sum(width_map.values()) - padding_budget)
+        for column in table.ordered_columns:
+            key = column.key.value
+            column.auto_width = False
+            column.width = type_width if key == "type" else width_map.get(key, column.width)
+        table.refresh(layout=True)
+
+    async def _load_local_rollups(self) -> None:
+        self._local_rollups = await self.store.list_group_rollups()
+        self._catalogue_status = "[#e0af68]Loading cached catalogue…[/]"
+        self._render_catalogue_live("[#e0af68]Local index ready · loading cached catalogue…[/]", True)
+        self._render_catalogue_card()
+        if self._groups:
+            self._render_types(self._raw_types())
+
+    async def _load_cached_types(self) -> None:
+        cached = await self.store.list_report_types()
+        if not cached:
+            self._catalogue_status = "[#e0af68]No cached catalogue yet · waiting for CKAN[/]"
+            self._render_catalogue_live("[#e0af68]No cached catalogue found · checking CKAN…[/]", True)
+            self._render_catalogue_card()
+            self._say(f"[#8c8c94]{voice.glyph('skip')}[/] no cached types yet — fetching from CKAN...")
+            self._render_detail_card()
+            return
+        self._catalogue_status = f"[#7aa2f7]Loaded {len(cached)} cached report types · checking CKAN[/]"
+        self._render_catalogue_live(f"[#7aa2f7]Loaded {len(cached)} cached report types · checking CKAN…[/]", True)
+        self._render_types(cached)
+        self._say(
+            f"[#7aa2f7]{voice.glyph('ok')}[/] loaded {len(cached)} cached types "
+            f"(refreshing from CKAN...)"
+        )
+
+    async def _refresh_types_from_ckan(self) -> None:
+        self._begin_task("refresh-types", "refreshing report types from CKAN")
+        self._catalogue_status = "[#e0af68]Refreshing live report types from CKAN…[/]"
+        self._render_catalogue_live("[#e0af68]Refreshing live report types from CKAN…[/]", True)
+        self._render_catalogue_card()
+        try:
+            try:
+                async with self.client as c:
+                    types = await c.list_report_types()
+                    recent = await c.list_recent_report_types(days=7)
+            except Exception as e:
+                self._catalogue_status = "[#e0af68]Live CKAN refresh failed · using cached catalogue[/]"
+                self._render_catalogue_live("[#e0af68]Live CKAN refresh failed · using cached catalogue[/]", False)
+                self._render_catalogue_card()
+                self._say(f"[#e0af68]{voice.glyph('warn')}[/] "
+                          f"couldn't refresh types from CKAN: {e}")
+                return
+            self._recent_groups = [item["name"] for item in recent[:5]]
+            self._recent_group_counts = {
+                item["name"]: int(item.get("count", 0) or 0) for item in recent
+            }
+            self._recent_more_count = max(0, len(recent) - len(self._recent_groups))
+            from datetime import datetime, timezone
+            await self.store.replace_report_types(
+                types,
+                facet_field="georesource_report_type",
+                now_iso=datetime.now(timezone.utc).isoformat(),
+            )
+            self._catalogue_status = f"[#9ece6a]Live catalogue ready · {len(types)} report types from CKAN[/]"
+            self._render_catalogue_live(f"[#9ece6a]Live catalogue ready · {len(types)} report types from CKAN[/]", False)
+            self._render_types(types)
+            self._say(f"[#9ece6a]{voice.glyph('ok')}[/] "
+                      f"refreshed {len(types)} types from CKAN")
+            sounds.play("scan_done")
+        finally:
+            self._end_task("refresh-types")
+
+    def _cursor_group(self) -> str | None:
+        try:
+            table = self.query_one("#types-table", DataTable)
+            row_key, _ = table.coordinate_to_cell_key(table.cursor_coordinate)
+            return row_key.value
+        except Exception:
+            return None
+
+    def _render_types(self, types: list[dict], filter_q: str | None = None) -> None:
+        from .palette import FG, FG_MUTED, PRIMARY, SECONDARY, SUCCESS, WARNING
+        GREEN, PINK = SUCCESS, PRIMARY
+        self._groups = [{"name": t["name"], "title": t.get("title"),
+                         "package_count": t.get("count", 0)} for t in types]
+        previous_selection = self._selected_group or self._cursor_group()
+
+        q = (self._filter_query if filter_q is None else filter_q).strip().lower()
+        followed_set = set(self.cfg.followed_types)
+        recent_set = set(self._recent_groups)
+
+        def _sort_key(t: dict) -> tuple:
+            return (
+                0 if t["name"] in recent_set else 1,
+                0 if t["name"] in followed_set else 1,
+                -int(t.get("count", 0) or 0),
+                (t.get("title") or t["name"]).lower(),
+            )
+
+        rows = sorted(types, key=_sort_key)
+        if q:
+            rows = [t for t in rows
+                    if q in (t.get("title") or "").lower()
+                    or q in t["name"].lower()]
+
+        table = self.query_one("#types-table", DataTable)
+        table.clear(columns=False)
+
+        for t in rows:
+            local = self._local_rollups.get(t["name"], {})
+            is_followed = t["name"] in followed_set
+            is_recent = t["name"] in recent_set
+            tick = f"[{GREEN}]▣[/]" if is_followed else f"[{FG_MUTED}]☐[/]"
+            prefix = f"[{PINK}]●[/] " if is_recent else ""
+            title = t.get("title") or t["name"]
+            count = t.get("count", 0)
+            table.add_row(
+                f"{tick}",
+                self._mode_for_group(t["name"]),
+                f"{prefix}{title}",
+                self._count_markup(int(count or 0), color=FG),
+                self._count_markup(int(local.get("complete_files", 0) or 0), color=SECONDARY),
+                self._count_markup(int(local.get("pending_files", 0) or 0), color=WARNING),
+                fmt.bytes_(int(local.get("remote_bytes", 0) or 0)),
+                fmt.bytes_(int(local.get("local_bytes", 0) or 0)),
+                self._status_for_group(t["name"]),
+                key=t["name"],
+            )
+        if rows:
+            row_names = {row["name"] for row in rows}
+            self._selected_group = previous_selection if previous_selection in row_names else rows[0]["name"]
+            try:
+                table.move_cursor(row=table.get_row_index(self._selected_group))
+            except Exception:
+                pass
+        else:
+            self._selected_group = None
+        self._render_table_subtitle()
+        self._render_catalogue_card()
+        self._render_detail_card()
+        self._render_selection_context()
+        self.call_after_refresh(self._resize_columns)
+
+    def _set_row_status(self, group: str, status_markup: str,
+                        ready: str | None = None,
+                        queued: str | None = None,
+                        local_bytes: str | None = None) -> None:
+        try:
+            table = self.query_one("#types-table", DataTable)
+            table.update_cell(group, "status", status_markup)
+            if ready is not None:
+                table.update_cell(group, "ready", ready)
+            if queued is not None:
+                table.update_cell(group, "queued", queued)
+            if local_bytes is not None:
+                table.update_cell(group, "local", local_bytes)
+        except Exception:
+            pass
 
     def on_data_table_row_highlighted(self, ev: DataTable.RowHighlighted) -> None:
         self._selected_group = ev.row_key.value if ev.row_key else None
-        asyncio.create_task(self._refresh_preview())
+        self._render_detail_card()
+        self._render_selection_context()
 
-    async def _refresh_preview(self) -> None:
-        """Refresh the preview panel for the highlighted group."""
-        select = self.query_one("#file-select", Select)
-        md = self.query_one("#preview-md", Markdown)
-        if not self._selected_group:
-            return
-        # Pick the most-recent package in the group and list its files.
-        packages = self.store.list_all_packages(self._selected_group)
-        if not packages:
-            select.set_options([("— nothing synced yet —", None)])
-            await md.update("_nothing downloaded for this type yet_")
-            return
-        packages = sorted(packages, key=lambda p: p.get("metadata_modified", ""), reverse=True)
-        pkg = packages[0]
-        files = preview.list_report_files(
-            self.cfg.sync_root, self._selected_group, pkg["id"],
-        )
-        if not files:
-            select.set_options([("— no files on disk —", None)])
-            await md.update(f"# {pkg.get('title', pkg['id'])}\n\n_no files yet_")
-            return
-        options = [(f"{p.name}  ({fmt.bytes_(p.stat().st_size)})", str(p)) for p in files]
-        select.set_options(options)
-        select.value = str(files[0])
-        await md.update(preview.render(files[0]))
-
-    def on_select_changed(self, ev: Select.Changed) -> None:
-        if ev.select.id != "file-select" or ev.value is None or ev.value == Select.BLANK:
-            return
-        path = Path(str(ev.value))
-        md = self.query_one("#preview-md", Markdown)
-        asyncio.create_task(md.update(preview.render(path)))
+    def _ensure_selection(self) -> str | None:
+        if self._selected_group:
+            return self._selected_group
+        self._selected_group = self._cursor_group()
+        self._render_detail_card()
+        self._render_selection_context()
+        return self._selected_group
 
     async def action_start(self) -> None:
-        if not self._selected_group:
-            self.query_one("#log", RichLog).write(
-                f"[#df8e1d]{voice.glyph('warn')}[/] pick a type first cunt"
+        if not self._ensure_selection():
+            self._say(
+                f"[#e0af68]{voice.glyph('warn')}[/] pick a report type first"
             )
             return
-        engine = self.engine
         try:
             async with self.client as _:
-                plan = await engine.plan(self._selected_group, self.cfg.default_filters)
+                plan = await self.engine.plan(self._selected_group, self.cfg.default_filters)
         except Exception as e:
-            self.query_one("#log", RichLog).write(f"[#d20f39]{voice.glyph('err')}[/] {e}")
+            self._say(f"[#f7768e]{voice.glyph('err')}[/] {e}")
             return
-        # Auto-generated default: {sync_root}/{group_name}/ — overridable in modal
-        default_path = self.cfg.sync_root / self._selected_group
-        modal = PreflightModal(
-            {"reports": plan.reports, "files": plan.files, "bytes": plan.bytes},
-            default_path=default_path,
+        if plan.files == 0:
+            self._say(f"[#9ece6a]{voice.glyph('ok')}[/] everything for {self._selected_group} is already up to date")
+            sounds.play("scan_done")
+            return
+        self._active_task = self.run_worker(
+            self._run(self._selected_group),
+            exclusive=True,
+            group="group-sync",
         )
 
-        def after(target: Path | None) -> None:
-            if target is not None:
-                self._active_task = asyncio.create_task(
-                    self._run(self._selected_group, target),
-                )
-
-        self.app.push_screen(modal, after)
-
-    async def _run(self, group: str, target_path: Path | None = None) -> None:
-        log = self.query_one("#log", RichLog)
-        bar = self.query_one("#active-bar", ProgressBar)
-        summary = self.query_one("#active-summary", Label)
+    async def _run(self, group: str) -> None:
         filters = dict(self.cfg.default_filters)
-        if target_path is not None:
-            filters["target_path"] = str(target_path)
+
+        state = {"files_done": 0, "files_total": 0, "bytes_done": 0,
+                 "cur_name": "", "cur_size": 0, "cur_done": 0}
+
+        def _status_markup() -> str:
+            pct = 0
+            if state["cur_size"] > 0:
+                pct = int(state["cur_done"] * 100 / state["cur_size"])
+            bar = fmt.progress_bar(state["cur_done"], max(state["cur_size"], 1),
+                                    width=10)
+            return f"[#7aa2f7]{bar}[/] [#ffffff]{pct:>3}%[/]"
 
         def on_event(ev: Event) -> None:
             k, p = ev.kind, ev.payload
             if k == "file_started":
-                summary.update(f"{p.get('name', '?')}  {fmt.bytes_(p.get('size', 0))}")
-                bar.update(total=p.get("size", 0), progress=0)
+                state["cur_name"] = p.get("name", "?")
+                state["cur_size"] = int(p.get("size", 0) or 0)
+                state["cur_done"] = 0
+                self._set_row_status(group, _status_markup())
+                self._begin_task("sync",
+                                 f"syncing {group}: {state['cur_name']}")
+                if isinstance(self.app, GsqSyncApp):
+                    self.app.set_live_download(
+                        group,
+                        scope=group,
+                        status=f"[#e0af68]starting {state['cur_name']}[/]",
+                        progress=0,
+                        total=max(state["files_total"], 1),
+                        remote_bytes=int(self._local_rollups.get(group, {}).get("remote_bytes", 0) or 0),
+                        local_bytes=int(self._local_rollups.get(group, {}).get("local_bytes", 0) or 0),
+                    )
             elif k == "file_progress":
-                bar.update(progress=p.get("done", 0))
+                state["cur_done"] = int(p.get("done", 0) or 0)
+                self._set_row_status(group, _status_markup())
+                if isinstance(self.app, GsqSyncApp):
+                    pct = int(state["cur_done"] * 100 / max(state["cur_size"], 1))
+                    self.app.set_live_download(
+                        group,
+                        scope=group,
+                        status=f"[#7aa2f7]{state['cur_name']} · {pct}%[/]",
+                        progress=state["files_done"],
+                        total=max(state["files_total"], 1),
+                        remote_bytes=int(self._local_rollups.get(group, {}).get("remote_bytes", 0) or 0),
+                        local_bytes=int(self._local_rollups.get(group, {}).get("local_bytes", 0) or 0),
+                    )
             elif k == "file_complete":
-                log.write(f"[#40a02b]{voice.glyph('ok')}[/] {p.get('name', '?')} {fmt.bytes_(p.get('bytes', 0))}")
+                state["files_done"] += 1
+                state["bytes_done"] += int(p.get("bytes", 0) or 0)
+                self._set_row_status(
+                    group,
+                    f"[#9ece6a]✓[/] [#ffffff]{state['files_done']} files[/]  "
+                    f"[#8c8c94]{fmt.bytes_(state['bytes_done'])}[/]",
+                    ready=self._count_markup(state["files_done"], color="#7aa2f7"),
+                    local_bytes=fmt.bytes_(state["bytes_done"]),
+                )
+                self._say(
+                    f"[#9ece6a]{voice.glyph('ok')}[/] "
+                    f"{p.get('name', '?')} · {fmt.bytes_(p.get('bytes', 0))}"
+                )
+                if isinstance(self.app, GsqSyncApp):
+                    self.app.set_live_download(
+                        group,
+                        scope=group,
+                        status=f"[#7aa2f7]{state['files_done']} files downloaded[/]",
+                        progress=state["files_done"],
+                        total=max(state["files_total"], 1),
+                        remote_bytes=int(self._local_rollups.get(group, {}).get("remote_bytes", 0) or 0),
+                        local_bytes=state["bytes_done"],
+                    )
             elif k == "file_error":
-                log.write(f"[#d20f39]{voice.glyph('err')}[/] "
+                self._set_row_status(group, "[#f7768e]✗ error[/]")
+                self._say(f"[#f7768e]{voice.glyph('err')}[/] "
                           + voice.say("error", "download_failed",
                                       name=p.get('name', '?'),
                                       detail=str(p.get('err', '?'))))
                 sounds.play("error")
+                if isinstance(self.app, GsqSyncApp):
+                    self.app.set_live_download(
+                        group,
+                        scope=group,
+                        status="[#f7768e]download error[/]",
+                        progress=state["files_done"],
+                        total=max(state["files_total"], 1),
+                        remote_bytes=int(self._local_rollups.get(group, {}).get("remote_bytes", 0) or 0),
+                        local_bytes=state["bytes_done"],
+                    )
             elif k == "batch_complete":
-                log.write(f"[#40a02b]{voice.glyph('done')}[/] "
+                self._set_row_status(
+                    group,
+                    f"[#9ece6a]✓ complete[/]",
+                    ready=self._count_markup(int(p.get('count', 0) or 0), color="#7aa2f7"),
+                    queued=self._count_markup(0, color="#8c8c94"),
+                    local_bytes=fmt.bytes_(state["bytes_done"]),
+                )
+                self._say(f"[#9ece6a]{voice.glyph('done')}[/] "
                           + voice.say("success", "sync_complete",
                                       count=fmt.count(p.get('count', 0)),
                                       size=fmt.bytes_(p.get('bytes', 0)),
                                       elapsed=fmt.duration(p.get('elapsed_s', 0))))
                 sounds.play("batch_done")
 
+        self._begin_task("sync", f"syncing {group}")
+        self._set_row_status(group, "[#e0af68]⟳ starting...[/]")
         try:
+            state["files_total"] = (await self.engine.plan(group, filters)).files
             async with self.client as _:
                 await self.engine.run(group, filters, on_event)
         except Exception as e:
-            log.write(f"[#d20f39]{voice.glyph('err')}[/] {e}")
+            self._set_row_status(group, "[#f7768e]✗ failed[/]")
+            self._say(f"[#f7768e]{voice.glyph('err')}[/] {e}")
             sounds.play("error")
+        finally:
+            await self._load_local_rollups()
+            self._end_task("sync")
+            if isinstance(self.app, GsqSyncApp):
+                self.app.clear_live_download(group)
 
     async def action_rescan(self) -> None:
-        if not self._selected_group:
+        if not self._ensure_selection():
             return
-        log = self.query_one("#log", RichLog)
-        log.write(f"[#1e66f5]{voice.glyph('active')}[/] {voice.say('status', 'scanning')}")
+        self._say(f"[#7aa2f7]{voice.glyph('active')}[/] {voice.say('status', 'scanning')}")
+        self._begin_task("scan", f"scanning {self._selected_group}")
         try:
             async with self.client as _:
                 r = await self.engine.scan(self._selected_group)
-            log.write(f"[#40a02b]{voice.glyph('ok')}[/] "
+            self._say(f"[#9ece6a]{voice.glyph('ok')}[/] "
                       + voice.say("success", "scan_complete",
                                   new=r.new, updated=r.updated))
             sounds.play("new_reports" if r.new > 0 else "scan_done")
+            await self._load_local_rollups()
         except Exception as e:
-            log.write(f"[#d20f39]{voice.glyph('err')}[/] {e}")
+            self._say(f"[#f7768e]{voice.glyph('err')}[/] {e}")
             sounds.play("error")
+        finally:
+            self._end_task("scan")
+
+    def action_focus_list(self) -> None:
+        try:
+            self.query_one("#types-table", DataTable).focus()
+        except Exception:
+            pass
+
+    def action_clear_filter(self) -> None:
+        if not self._filter_query and not self.query_one("#table-filter", Input).has_focus:
+            self.action_focus_list()
+            return
+        self._filter_query = ""
+        field = self.query_one("#table-filter", Input)
+        field.value = ""
+        field.display = False
+        self._render_types(self._raw_types())
+        self.action_focus_list()
+
+    def _raw_types(self) -> list[dict]:
+        return [
+            {"name": g["name"], "title": g.get("title"),
+             "count": g.get("package_count", 0)}
+            for g in self._groups
+        ]
 
     async def action_follow(self) -> None:
-        if not self._selected_group:
+        if not self._ensure_selection():
+            self._say(
+                f"[#e0af68]{voice.glyph('warn')}[/] pick a report type first"
+            )
             return
         g = self._selected_group
         followed = list(self.cfg.followed_types)
         if g in followed:
             followed.remove(g)
+            msg = f"unfollowed {g}"
         else:
             followed.append(g)
+            msg = f"following {g}"
         self.cfg = replace(self.cfg, followed_types=followed)
         save_config(self.cfg)
-        # redraw types table
-        table = self.query_one("#types-table", DataTable)
-        table.clear(columns=False)
-        for gd in self._groups:
-            flag = "▣" if gd.get("name") in followed else "☐"
-            table.add_row(flag, gd.get("title") or gd.get("name"),
-                          fmt.count(gd.get("package_count", 0)), "",
-                          key=gd.get("name"))
+        self._render_types(self._raw_types())
+        self._say(f"[#7aa2f7]{voice.glyph('ok')}[/] {msg}")
+        sounds.play("click")
 
     def action_search(self) -> None:
-        """Search within the highlighted report type (or everywhere if none)."""
-        scope_group = self._selected_group
-        scope_label = None
-        if scope_group:
-            for g in self._groups:
-                if g.get("name") == scope_group:
-                    scope_label = g.get("title") or scope_group
-                    break
-        else:
-            scope_label = "all types"
-        self.app.push_screen(
-            SearchScreen(self.client, self.store,
-                         scope_group=scope_group, scope_label=scope_label),
-            self._after_search,
-        )
+        field = self.query_one("#table-filter", Input)
+        field.display = True
+        field.focus()
+
+    def action_command_palette(self) -> None:
+        self.action_search()
 
     def action_search_all(self) -> None:
         """Search across all report types, ignoring current highlight."""
@@ -420,8 +1780,7 @@ class HomeScreen(Screen):
     def _after_search(self, hit: SearchHit | None) -> None:
         if hit is None:
             return
-        log = self.query_one("#log", RichLog)
-        log.write(f"[#1e66f5]{voice.glyph('new')}[/] opened: {hit.title}")
+        self._say(f"[#7aa2f7]{voice.glyph('new')}[/] opened: {hit.title}")
         # Jump to the group in the table if we have it
         if hit.group:
             table = self.query_one("#types-table", DataTable)
@@ -431,39 +1790,69 @@ class HomeScreen(Screen):
                 self._selected_group = hit.group
             except Exception:
                 pass
-        # If files are already on disk, pop preview
-        from . import preview as _pv
-        files = _pv.list_report_files(self.cfg.sync_root, hit.group, hit.package_id)
-        if files:
-            self.app.push_screen(PreviewScreen(files[0]))
+        # Open the preview browser for the hit's type.
+        title = next(
+            (g.get("title") or g.get("name") for g in self._groups
+             if g.get("name") == hit.group),
+            hit.group or "report",
+        )
+        self.app.push_screen(
+            PreviewBrowserScreen(
+                sync_root=self.cfg.sync_root,
+                cfg=self.cfg,
+                store=self.store,
+                client=self.client,
+                group=hit.group or "",
+                group_title=title,
+            )
+        )
 
     def action_open_preview(self) -> None:
-        """Open the current preview file in a new full-screen preview tab."""
-        try:
-            select = self.query_one("#file-select", Select)
-        except Exception:
+        if not self._ensure_selection():
+            self._say(
+                f"[#e0af68]{voice.glyph('warn')}[/] pick a report type first"
+            )
             return
-        val = select.value
-        if not val or val == Select.BLANK:
-            return
-        path = Path(str(val))
-        if path.exists():
-            sounds.play("click")
-            self.app.push_screen(PreviewScreen(path))
-
-    def action_quit(self) -> None:
-        sounds.play("shutdown")
-        self.app.exit()
-
+        sounds.play("click")
+        title = next(
+            (g.get("title") or g.get("name") for g in self._groups
+             if g.get("name") == self._selected_group),
+            self._selected_group,
+        )
+        self.app.push_screen(
+            PreviewBrowserScreen(
+                sync_root=self.cfg.sync_root,
+                cfg=self.cfg,
+                store=self.store,
+                client=self.client,
+                group=self._selected_group,
+                group_title=title,
+            )
+        )
 
 class GsqSyncApp(App):
     TITLE = "gsq-sync"
     SUB_TITLE = "Queensland geoscience · CKAN mirror"
+    ENABLE_COMMAND_PALETTE = True
     CSS = """
-    Screen { background: #eff1f5; }
-    Header { background: #1e66f5; color: #eff1f5; }
-    Footer { background: #ccd0da; color: #4c4f69; }
+    Screen { background: $background; }
     """
+
+    # App-level quit — priority so it fires regardless of focused widget
+    # or any Screen binding that might have caught the same key.
+    BINDINGS = [
+        Binding("d",       "open_downloads", "downloads", show=True, priority=True),
+        Binding("q",       "quit_now", "quit", show=True, priority=True),
+        Binding("ctrl+c",  "quit_now", "quit", show=False, priority=True),
+        Binding("ctrl+q",  "quit_now", "quit", show=False, priority=True),
+    ]
+
+    def action_quit_now(self) -> None:
+        try:
+            sounds.play("shutdown")
+        except Exception:
+            pass
+        self.exit()
 
     def __init__(self) -> None:
         super().__init__()
@@ -472,15 +1861,43 @@ class GsqSyncApp(App):
         _logger.setup(self.cfg.sync_root)
         self.store = Store(self.cfg.sync_root)
         self.client = CkanClient()
+        self.live_downloads: dict[str, dict[str, Any]] = {}
+
+    def set_live_download(
+        self,
+        group: str,
+        *,
+        scope: str,
+        status: str,
+        progress: int,
+        total: int,
+        remote_bytes: int,
+        local_bytes: int,
+    ) -> None:
+        self.live_downloads[group] = {
+            "scope": scope,
+            "status": status,
+            "progress": progress,
+            "total": total,
+            "remote_bytes": remote_bytes,
+            "local_bytes": local_bytes,
+        }
+
+    def clear_live_download(self, group: str) -> None:
+        self.live_downloads.pop(group, None)
 
     async def on_mount(self) -> None:
+        # Install the shared app theme before mounting any screen so
+        # all DEFAULT_CSS blocks can reference $primary / $surface / etc.
+        from .palette import THEME as _APP_THEME
+        self.register_theme(_APP_THEME)
+        self.theme = "tokyo-night-black"
+
         await self.store.init()
-        self.push_screen(SplashScreen())
-        self.set_timer(1.5, self._after_splash)
+        self._after_splash()
 
     def _after_splash(self) -> None:
-        if isinstance(self.screen, SplashScreen):
-            self.pop_screen()
+        """Called when the splash is dismissed (by keypress after min-stay or timeout)."""
         if not self.cfg.configured:
             def done(cfg: Config | None) -> None:
                 if cfg is None:
@@ -495,6 +1912,7 @@ class GsqSyncApp(App):
         else:
             self.push_screen(HomeScreen(self.cfg, self.stats, self.store, self.client))
 
+
     async def _goto_home(self) -> None:
         await self.store.init()
         self.push_screen(HomeScreen(self.cfg, self.stats, self.store, self.client))
@@ -504,6 +1922,11 @@ class GsqSyncApp(App):
             await self.store.close()
         except Exception:
             pass
+
+    def action_open_downloads(self) -> None:
+        if not self.cfg.configured:
+            return
+        self.push_screen(DownloadsScreen(self.cfg, self.store, self.client))
 
 
 def run() -> None:
