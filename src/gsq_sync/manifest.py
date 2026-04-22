@@ -213,17 +213,17 @@ def _write_with_theme(
     header_fmt = fmt(
         bold=True,
         bg_color=tn.get("mantle", "#EFF1F5"),
-        font_color=tn.get("fg", "#000000"),
+        font_color=tn.get("fg", "#080808"),
         border=1,
         border_color=tn.get("border", "#DCE0E8"),
     )
     cell_fmt = fmt(
-        font_color=tn.get("fg", "#000000"),
+        font_color=tn.get("fg", "#080808"),
         border=1,
         border_color=tn.get("border", "#DCE0E8"),
     )
     zebra_fmt = fmt(
-        font_color=tn.get("fg", "#000000"),
+        font_color=tn.get("fg", "#080808"),
         bg_color=tn.get("zebra", "#F7F8FA"),
         border=1,
         border_color=tn.get("border", "#DCE0E8"),

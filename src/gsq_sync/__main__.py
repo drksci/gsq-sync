@@ -23,14 +23,14 @@ def main() -> int:
         os.environ["GSQ_SYNC_MUTE"] = "1"
 
     if args.reset_config:
-        from .config import app_data_dir
+        from gsq_sync.config import app_data_dir
         cfg = app_data_dir() / "config.json"
         if cfg.exists():
             cfg.unlink()
             print(f"removed {cfg}")
         return 0
 
-    from .config import load_config, save_config
+    from gsq_sync.config import load_config, save_config
     cfg = load_config()
     if args.sync_root:
         from dataclasses import replace
@@ -40,17 +40,17 @@ def main() -> int:
     if args.headless_scan:
         return _headless_scan(cfg, args.headless_scan)
 
-    from .app import run
+    from gsq_sync.app import run
     run()
     return 0
 
 
 def _headless_scan(cfg, group: str) -> int:
     import asyncio
-    from .ckan import CkanClient
-    from .store import Store
-    from .sync import SyncEngine
-    from . import logger as _logger
+    from gsq_sync.ckan import CkanClient
+    from gsq_sync.store import Store
+    from gsq_sync.sync import SyncEngine
+    from gsq_sync import logger as _logger
 
     _logger.setup(cfg.sync_root)
 

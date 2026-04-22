@@ -138,9 +138,9 @@ class TestCorruptFileQuarantine:
         corrupt_files = list(isolated_app_dir.glob(".corrupt-*"))
         assert len(corrupt_files) == 1
         name = corrupt_files[0].name
-        # Format: .corrupt-{ts}-config.json
+        # Format: .corrupt-{ts}-config.json  →  ['.corrupt', '{ts}', 'config.json']
         parts = name.split("-")
-        ts = int(parts[2])
+        ts = int(parts[1])
         assert before <= ts <= after + 1
 
 

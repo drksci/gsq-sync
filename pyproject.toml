@@ -15,6 +15,8 @@ dependencies = [
     "humanize>=4.9",
     "aiosqlite>=0.20",
     "anyio>=4.3",
+    "pywebview>=6.2.1",
+    "textual-pyfiglet>=1.0.0",
 ]
 
 [project.scripts]
