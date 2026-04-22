@@ -1,0 +1,112 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag name (e.g. v0.1.0) — creates release if absent"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-14
+            suffix: macos-arm64
+            binary: gsq-sync
+            archive: tar.gz
+          - os: windows-2022
+            suffix: windows-x64
+            binary: gsq-sync.exe
+            archive: zip
+          - os: ubuntu-22.04
+            suffix: linux-x64
+            binary: gsq-sync
+            archive: tar.gz
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v3
+        with:
+          enable-cache: true
+
+      - name: Set up Python
+        run: uv python install 3.12
+
+      - name: Install deps
+        run: uv sync --extra dev
+
+      - name: Generate icon
+        run: uv run python scripts/gen_icon.py
+        shell: bash
+
+      - name: Generate sound assets
+        run: uv run python scripts/gen_sounds.py
+        shell: bash
+
+      - name: Build onefile with PyInstaller
+        run: uv run pyinstaller pyinstaller.spec --clean --noconfirm
+
+      - name: Package (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          cd dist
+          if [ -d "GSQ Sync.app" ]; then
+            ditto -c -k --sequesterRsrc --keepParent "GSQ Sync.app" "gsq-sync-${{ github.ref_name || inputs.tag }}-${{ matrix.suffix }}.zip"
+          fi
+          tar czf "gsq-sync-${{ github.ref_name || inputs.tag }}-${{ matrix.suffix }}.tar.gz" "${{ matrix.binary }}"
+
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        run: |
+          cd dist
+          Compress-Archive -Path ${{ matrix.binary }} -DestinationPath "gsq-sync-${{ github.ref_name || inputs.tag }}-${{ matrix.suffix }}.zip"
+        shell: pwsh
+
+      - name: Package (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          cd dist
+          tar czf "gsq-sync-${{ github.ref_name || inputs.tag }}-${{ matrix.suffix }}.tar.gz" "${{ matrix.binary }}"
+
+      - name: Smoke test
+        run: |
+          cd dist
+          ./${{ matrix.binary }} --version || ${{ matrix.binary }} --version
+        shell: bash
+        continue-on-error: true
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: gsq-sync-${{ matrix.suffix }}
+          path: |
+            dist/*.tar.gz
+            dist/*.zip
+
+  release:
+    needs: build
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Create release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name || inputs.tag }}
+          name: ${{ github.ref_name || inputs.tag }}
+          generate_release_notes: true
+          files: |
+            artifacts/*.tar.gz
+            artifacts/*.zip

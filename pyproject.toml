@@ -1,0 +1,44 @@
+[project]
+name = "gsq-sync"
+version = "0.1.0"
+description = "Queensland geoscience CKAN mirror with a Textual TUI"
+authors = [{ name = "drksci", email = "blake@roland.id.au" }]
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "textual>=0.85",
+    "rich>=13.7",
+    "ckanapi>=4.8",
+    "httpx[http2]>=0.27",
+    "xlsxwriter>=3.2",
+    "platformdirs>=4.2",
+    "humanize>=4.9",
+    "aiosqlite>=0.20",
+    "anyio>=4.3",
+]
+
+[project.scripts]
+gsq-sync = "gsq_sync.__main__:main"
+
+[project.optional-dependencies]
+dev = ["pyinstaller>=6.6", "textual-dev>=1.5", "pytest>=8.0"]
+
+[build-system]
+requires = ["hatchling>=1.24"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/gsq_sync"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"src/gsq_sync/assets" = "gsq_sync/assets"
+
+[dependency-groups]
+dev = [
+    "pytest-asyncio>=1.3.0",
+]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]
+markers = ["e2e: end-to-end tests", "network: requires internet"]
