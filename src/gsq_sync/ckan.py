@@ -21,6 +21,7 @@ BROWSER_UA = (
 )
 
 DEFAULT_TIMEOUT = httpx.Timeout(30.0, connect=10.0)
+REPORT_TYPE_FIELD = "georesource_report_type"
 
 
 class CkanError(Exception):
@@ -93,7 +94,7 @@ class CkanClient:
         return await self._get("group_list", {"all_fields": "true"})
 
     async def list_report_types(
-        self, facet_field: str = "georesource_report_type", limit: int = 100,
+        self, facet_field: str = REPORT_TYPE_FIELD, limit: int = 100,
     ) -> list[dict[str, Any]]:
         """Return report-type facets from the QLD catalogue.
 
@@ -129,7 +130,7 @@ class CkanClient:
     async def list_recent_report_types(
         self,
         *,
-        facet_field: str = "georesource_report_type",
+        facet_field: str = REPORT_TYPE_FIELD,
         days: int = 7,
         limit: int = 200,
     ) -> list[dict[str, Any]]:
@@ -170,6 +171,7 @@ class CkanClient:
     async def search_packages(
         self,
         group: str | None = None,
+        group_uri: str | None = None,
         date_from: str | None = None,
         date_to: str | None = None,
         start: int = 0,
@@ -181,7 +183,8 @@ class CkanClient:
         Returns the raw result dict with keys ``count`` and ``results``.
 
         Args:
-            group: CKAN group name to filter by.
+            group: Report-type slug to filter by.
+            group_uri: Exact CKAN facet value / URI for the report type, if known.
             date_from: ISO date string (YYYY-MM-DD) for metadata_modified lower bound.
             date_to: ISO date string (YYYY-MM-DD) for metadata_modified upper bound.
             start: Offset for pagination.
@@ -198,8 +201,13 @@ class CkanClient:
 
         fq_parts: list[str] = []
 
-        if group:
-            fq_parts.append(f"groups:{group}")
+        if group_uri:
+            fq_parts.append(f'{REPORT_TYPE_FIELD}:"{_solr_escape(group_uri)}"')
+        elif group:
+            escaped = _solr_escape(group)
+            fq_parts.append(
+                f'({REPORT_TYPE_FIELD}:"{escaped}" OR {REPORT_TYPE_FIELD}:*{escaped})'
+            )
 
         if date_from and date_to:
             fq_parts.append(
@@ -240,3 +248,14 @@ def resource_to_s3_url(resource: dict[str, Any]) -> str:
     # URL-encode only the filename portion (spaces → %20 etc.)
     filename = urllib.parse.quote(filename, safe=".-_~")
     return f"{S3_BASE}/{resource_id}/{filename}"
+
+
+def _solr_escape(value: str) -> str:
+    """Escape special chars for use in a quoted Solr fragment."""
+    specials = '\\+-!():^[]\"{}~*?|&;/'
+    escaped = []
+    for char in value:
+        if char in specials:
+            escaped.append("\\")
+        escaped.append(char)
+    return "".join(escaped)

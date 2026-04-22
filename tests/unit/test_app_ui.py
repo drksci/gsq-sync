@@ -18,6 +18,7 @@ from gsq_sync.app import (
 )
 from gsq_sync.config import Config, Stats
 from gsq_sync.palette import THEME
+from gsq_sync.splash import SplashScreen
 from gsq_sync.store import Store
 from gsq_sync.sync import ScanResult, SyncEngine
 
@@ -34,6 +35,9 @@ class StubClient:
 
     async def list_report_types(self) -> list[dict[str, object]]:
         return list(self._report_types)
+
+    async def list_recent_report_types(self, *, days: int = 7) -> list[dict[str, object]]:
+        return list(self._report_types[:days])
 
     async def search_packages(self, **_: object) -> dict[str, object]:
         return {"results": []}
@@ -190,7 +194,48 @@ async def test_plan_counts_packages_not_files(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_scan_uses_report_type_uri_for_ckan_scope(tmp_path):
+    store = Store(tmp_path)
+    await store.init()
+
+    class ScanClient:
+        def __init__(self) -> None:
+            self.calls: list[dict[str, object]] = []
+
+        async def search_packages(self, **kwargs: object) -> dict[str, object]:
+            self.calls.append(kwargs)
+            return {"results": [], "count": 0}
+
+    client = ScanClient()
+    engine = SyncEngine(Config(sync_root=tmp_path, configured=True), store, client)  # type: ignore[arg-type]
+
+    await engine.scan("coal", group_uri="https://example.test/report-type/coal")
+
+    assert client.calls
+    assert client.calls[0]["group"] == "coal"
+    assert client.calls[0]["group_uri"] == "https://example.test/report-type/coal"
+    await store.close()
+
+
+@pytest.mark.asyncio
 async def test_configured_app_lands_on_home_without_blocking_splash(tmp_path, monkeypatch):
+    cfg = Config(sync_root=tmp_path, configured=True)
+    _mute_ui_side_effects(monkeypatch)
+    monkeypatch.setattr("gsq_sync.app.load_config", lambda: cfg)
+    monkeypatch.setattr("gsq_sync.app.load_stats", lambda: Stats())
+    monkeypatch.setattr("gsq_sync.app.CkanClient", lambda: StubClient(_report_types()))
+
+    app = GsqSyncApp(show_splash=False)
+
+    async with app.run_test(size=(140, 40)) as pilot:
+        await pilot.pause()
+
+        assert isinstance(app.screen, HomeScreen)
+        assert app.screen.query_one("#types-table", DataTable).has_focus
+
+
+@pytest.mark.asyncio
+async def test_configured_app_defaults_to_locked_splash_before_home(tmp_path, monkeypatch):
     cfg = Config(sync_root=tmp_path, configured=True)
     _mute_ui_side_effects(monkeypatch)
     monkeypatch.setattr("gsq_sync.app.load_config", lambda: cfg)
@@ -202,8 +247,13 @@ async def test_configured_app_lands_on_home_without_blocking_splash(tmp_path, mo
     async with app.run_test(size=(140, 40)) as pilot:
         await pilot.pause()
 
-        assert isinstance(app.screen, HomeScreen)
-        assert app.screen.query_one("#types-table", DataTable).has_focus
+        assert isinstance(app.screen, SplashScreen)
+
+        await pilot.press("space")
+        await pilot.pause()
+
+        assert isinstance(app.screen, SplashScreen)
+        assert app.screen._pending_close is True
 
 
 @pytest.mark.asyncio
@@ -339,7 +389,7 @@ async def test_downloads_screen_opens_from_global_binding(tmp_path, monkeypatch)
     monkeypatch.setattr("gsq_sync.app.load_stats", lambda: Stats())
     monkeypatch.setattr("gsq_sync.app.CkanClient", lambda: StubClient(_report_types()))
 
-    app = GsqSyncApp()
+    app = GsqSyncApp(show_splash=False)
 
     async with app.run_test(size=(140, 40)) as pilot:
         await pilot.pause()
@@ -350,10 +400,73 @@ async def test_downloads_screen_opens_from_global_binding(tmp_path, monkeypatch)
 
 
 @pytest.mark.asyncio
-async def test_startup_status_surfaces_render_during_background_refresh(tmp_path, monkeypatch):
+async def test_downloads_screen_space_and_x_control_live_download(tmp_path, monkeypatch):
+    cfg = Config(sync_root=tmp_path, configured=True)
+    _mute_ui_side_effects(monkeypatch)
+    monkeypatch.setattr("gsq_sync.app.load_config", lambda: cfg)
+    monkeypatch.setattr("gsq_sync.app.load_stats", lambda: Stats())
+    monkeypatch.setattr("gsq_sync.app.CkanClient", lambda: StubClient(_report_types()))
+
+    app = GsqSyncApp(show_splash=False)
+    calls: list[str] = []
+
+    async def pause_download() -> None:
+        calls.append("pause")
+
+    async def resume_download() -> None:
+        calls.append("resume")
+
+    def cancel_download() -> None:
+        calls.append("cancel")
+
+    async with app.run_test(size=(140, 40)) as pilot:
+        await pilot.pause()
+        app.set_live_download(
+            "coal",
+            scope="coal",
+            status="[#7aa2f7]coal-1.pdf · 50%[/]",
+            progress=1,
+            total=3,
+            remote_bytes=300,
+            local_bytes=100,
+            pause_action=pause_download,
+            resume_action=resume_download,
+            cancel_action=cancel_download,
+            paused=False,
+        )
+
+        await pilot.press("d")
+        await pilot.pause()
+
+        assert isinstance(app.screen, DownloadsScreen)
+
+        await pilot.press("space")
+        await pilot.pause()
+
+        assert calls == ["pause"]
+        assert app.live_downloads["coal"]["paused"] is True
+        assert app.live_downloads["coal"]["status"] == "[#e0af68]paused[/]"
+
+        await pilot.press("space")
+        await pilot.pause()
+
+        assert calls == ["pause", "resume"]
+        assert app.live_downloads["coal"]["paused"] is False
+        assert app.live_downloads["coal"]["status"] == "[#7aa2f7]resumed[/]"
+
+        await pilot.press("x")
+        await pilot.pause()
+
+        assert calls == ["pause", "resume", "cancel"]
+        assert app.live_downloads["coal"]["status"] == "[#f7768e]cancelling[/]"
+
+
+@pytest.mark.asyncio
+async def test_home_remains_responsive_during_background_metadata_refresh(tmp_path, monkeypatch):
     store = Store(tmp_path)
     await _seed_store(store)
     _mute_ui_side_effects(monkeypatch)
+    monkeypatch.setattr("gsq_sync.app.CkanClient", lambda: StubClient(_report_types()))
     refresh_started = asyncio.Event()
     release_refresh = asyncio.Event()
     client = SlowStubClient(
@@ -375,6 +488,13 @@ async def test_startup_status_surfaces_render_during_background_refresh(tmp_path
         detail_card = screen.query_one("#detail-card", Static)
 
         assert "refresh-types" in titlebar.tasks
+        assert screen._selected_group == "coal"
+
+        await pilot.press("down")
+        await pilot.pause()
+
+        assert screen._selected_group == "petroleum"
+        assert screen.query_one("#types-table", DataTable).has_focus
         assert isinstance(titlebar.render(), str)
         assert activity.message
         assert isinstance(activity.render(), str)
@@ -400,7 +520,7 @@ async def test_rescan_success_does_not_play_error_sound(tmp_path, monkeypatch):
     app = HomeHarness(screen)
 
     class FakeEngine:
-        async def scan(self, group: str) -> ScanResult:
+        async def scan(self, group: str, **_: object) -> ScanResult:
             assert group == "coal"
             return ScanResult(new=0, updated=2, removed=0)
 

@@ -69,7 +69,7 @@ class SyncEngine:
 
     # ── scan ──────────────────────────────────────────────────────────────────
 
-    async def scan(self, group: str) -> ScanResult:
+    async def scan(self, group: str, *, group_uri: str | None = None) -> ScanResult:
         """Paginate package_search filtered by metadata_modified since last scan.
 
         Upserts packages and resources to the store, records a scan_log entry.
@@ -82,6 +82,7 @@ class SyncEngine:
         while True:
             page = await self._client.search_packages(
                 group=group,
+                group_uri=group_uri,
                 date_from=last_scan[:10] if last_scan else None,
                 start=start,
                 rows=rows,
@@ -123,6 +124,7 @@ class SyncEngine:
                             "last_modified": res.get("last_modified"),
                         }
                     )
+                await asyncio.sleep(0)
 
             start += len(packages)
             if start >= page.get("count", 0):

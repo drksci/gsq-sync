@@ -110,12 +110,14 @@ class SearchScreen(ModalScreen[SearchHit | None]):
 
     def __init__(self, client: Any, store: Any,
                  scope_group: str | None = None,
-                 scope_label: str | None = None) -> None:
+                 scope_label: str | None = None,
+                 scope_group_uri: str | None = None) -> None:
         super().__init__()
         self.client = client
         self.store = store
         self.scope_group = scope_group
         self.scope_label = scope_label or "all types"
+        self.scope_group_uri = scope_group_uri
         self._debounce_task: asyncio.Task | None = None
         self._hits: list[SearchHit] = []
         self._source = "ckan"  # or "local"
@@ -233,7 +235,7 @@ class SearchScreen(ModalScreen[SearchHit | None]):
 
     async def _search_ckan(self, keyword: str) -> list[SearchHit]:
         result = await self.client.search_packages(
-            group=self.scope_group, q=keyword, rows=40,
+            group=self.scope_group, group_uri=self.scope_group_uri, q=keyword, rows=40,
         )
         hits: list[SearchHit] = []
         for pkg in result.get("results", []):

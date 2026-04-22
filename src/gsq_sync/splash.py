@@ -7,9 +7,9 @@ import math
 from rich.text import Text
 from textual.app import ComposeResult
 from textual.binding import Binding
-from textual.containers import Center, Horizontal, Middle, Vertical
+from textual.containers import Center, Middle, Vertical
 from textual.screen import Screen
-from textual.widgets import LoadingIndicator, Static
+from textual.widgets import Static
 
 from . import motds
 from .palette import ACCENT, BG, FG, FG_DIM, FG_DISABLED, FG_MUTED, PRIMARY, SECONDARY, SURFACE
@@ -101,11 +101,10 @@ class SplashScreen(Screen):
     DEFAULT_CSS = f"""
     SplashScreen {{ align: center middle; background: {BG}; }}
     #splash-shell {{
-        width: 84;
-        max-width: 92;
-        padding: 1 3 2 3;
-        border: round {PRIMARY};
-        background: {SURFACE};
+        width: 78;
+        max-width: 88;
+        padding: 1 2 2 2;
+        background: transparent;
     }}
     #splash-stack {{ width: 1fr; height: auto; align: center middle; }}
     #flag {{ content-align: center middle; padding: 0 0 1 0; width: auto; }}
@@ -118,20 +117,11 @@ class SplashScreen(Screen):
         content-align: center middle;
         padding-bottom: 1;
     }}
-    #status-row {{
-        height: auto;
-        align-horizontal: center;
-        align-vertical: middle;
-        padding-top: 1;
-    }}
-    #loading {{
-        width: 3;
-        color: {ACCENT};
-        margin-right: 1;
-    }}
     #status {{
-        color: {FG_DIM};
+        color: {ACCENT};
         content-align: center middle;
+        text-align: center;
+        padding-top: 1;
     }}
     #motd {{
         color: {PRIMARY};
@@ -182,8 +172,7 @@ class SplashScreen(Screen):
                             "Queensland geoscience catalogue mirror",
                             id="tagline",
                         )
-                    with Horizontal(id="status-row"):
-                        yield LoadingIndicator(id="loading")
+                    with Center():
                         yield Static(self._status_lines[0], id="status")
                     with Center():
                         yield Static(motds.pick(), id="motd")

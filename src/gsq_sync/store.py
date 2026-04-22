@@ -27,7 +27,7 @@ CREATE TABLE IF NOT EXISTS resources (
     etag            TEXT,
     url             TEXT,
     last_modified   TEXT,
-    state           TEXT NOT NULL DEFAULT 'pending',
+    state           TEXT NOT NULL DEFAULT 'skipped',
     bytes_written   INTEGER,
     fetched_at      TEXT,
     error_count     INTEGER NOT NULL DEFAULT 0,
@@ -54,6 +54,7 @@ CREATE TABLE IF NOT EXISTS report_types (
     name         TEXT PRIMARY KEY,
     title        TEXT,
     count        INTEGER NOT NULL DEFAULT 0,
+    uri          TEXT,
     facet_field  TEXT,   -- which CKAN facet/extra it came from
     last_seen    TEXT
 );
@@ -82,7 +83,17 @@ class Store:
         self._db = await aiosqlite.connect(self._path)
         self._db.row_factory = aiosqlite.Row
         await self._db.executescript(_DDL)
+        await self._ensure_report_type_columns()
         await self._db.commit()
+
+    async def _ensure_report_type_columns(self) -> None:
+        """Apply lightweight schema additions for existing stores."""
+        rows: list[aiosqlite.Row]
+        async with self._db.execute("PRAGMA table_info(report_types)") as cur:  # type: ignore[union-attr]
+            rows = await cur.fetchall()
+        columns = {row["name"] for row in rows}
+        if "uri" not in columns:
+            await self._db.execute("ALTER TABLE report_types ADD COLUMN uri TEXT")  # type: ignore[union-attr]
 
     async def close(self) -> None:
         if self._db is not None:
@@ -139,7 +150,7 @@ class Store:
             INSERT INTO resources
                 (id, package_id, group_name, filename, size, etag, url, last_modified, state)
             VALUES
-                (:id, :package_id, :group_name, :filename, :size, :etag, :url, :last_modified, 'pending')
+                (:id, :package_id, :group_name, :filename, :size, :etag, :url, :last_modified, 'skipped')
             ON CONFLICT(id) DO UPDATE SET
                 package_id    = excluded.package_id,
                 group_name    = excluded.group_name,
@@ -201,9 +212,9 @@ class Store:
         group: str | None = None,
         limit: int = 500,
     ) -> list[dict[str, Any]]:
-        """Return resources with state in (pending, partial, error)."""
+        """Return resources eligible for download."""
         base = (
-            "SELECT * FROM resources WHERE state IN ('pending', 'partial', 'error')"
+            "SELECT * FROM resources WHERE state IN ('pending', 'partial', 'error', 'skipped')"
         )
         params: list[Any] = []
 
@@ -284,6 +295,14 @@ class Store:
             sql += " WHERE group_name = ?"
             params.append(group)
         async with self._conn().execute(sql, params) as cur:
+            rows = await cur.fetchall()
+        return [dict(r) for r in rows]
+
+    async def list_package_resources(self, package_id: str) -> list[dict[str, Any]]:
+        async with self._conn().execute(
+            "SELECT * FROM resources WHERE package_id = ? ORDER BY filename ASC",
+            (package_id,),
+        ) as cur:
             rows = await cur.fetchall()
         return [dict(r) for r in rows]
 
@@ -443,10 +462,16 @@ class Store:
         for t in types:
             await db.execute(
                 "INSERT OR REPLACE INTO report_types "
-                "(name, title, count, facet_field, last_seen) "
-                "VALUES (?, ?, ?, ?, ?)",
-                (t["name"], t.get("title") or t["name"],
-                 int(t.get("count", 0)), facet_field, now_iso),
+                "(name, title, count, uri, facet_field, last_seen) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (
+                    t["name"],
+                    t.get("title") or t["name"],
+                    int(t.get("count", 0)),
+                    t.get("uri"),
+                    facet_field,
+                    now_iso,
+                ),
             )
         await db.commit()
 

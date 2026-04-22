@@ -128,7 +128,7 @@ class TestListPending:
         assert "res-partial" in ids
         assert "res-error" in ids
         assert "res-complete" not in ids
-        assert "res-skipped" not in ids
+        assert "res-skipped" in ids
 
     async def test_group_filter(self, store):
         for grp in ["coal", "petroleum"]:
@@ -156,7 +156,7 @@ class TestCountsByState:
         await store.mark_state("r2", "error", error="oops")
 
         counts = await store.counts_by_state()
-        assert counts["pending"] == 1
+        assert counts["skipped"] == 1
         assert counts["complete"] == 1
         assert counts["error"] == 1
 
