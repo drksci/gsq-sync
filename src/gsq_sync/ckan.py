@@ -223,6 +223,42 @@ class CkanClient:
 
         return await self._get("package_search", params)
 
+    async def collection_summary(
+        self,
+        group: str | None = None,
+        group_uri: str | None = None,
+    ) -> dict[str, Any]:
+        """Return a cheap count-only summary for a collection.
+
+        Issues a single ``package_search`` with ``rows=0`` — no package data
+        is returned.  Result keys:
+
+        - ``count``: total number of matching packages.
+        - ``remote_bytes``: always ``None`` (CKAN Solr does not expose aggregate
+          resource sizes in facets without custom config).
+        """
+        params: dict[str, Any] = {
+            "rows": 0,
+            "include_private": "false",
+        }
+
+        fq_parts: list[str] = []
+        if group_uri:
+            fq_parts.append(f'{REPORT_TYPE_FIELD}:"{_solr_escape(group_uri)}"')
+        elif group:
+            escaped = _solr_escape(group)
+            fq_parts.append(
+                f'({REPORT_TYPE_FIELD}:"{escaped}" OR {REPORT_TYPE_FIELD}:*{escaped})'
+            )
+        if fq_parts:
+            params["fq"] = " AND ".join(fq_parts)
+
+        result = await self._get("package_search", params)
+        return {
+            "count": int(result.get("count", 0) or 0),
+            "remote_bytes": None,
+        }
+
     async def get_package(self, id: str) -> dict[str, Any]:
         """Fetch a single package (dataset) by id or name."""
         return await self._get("package_show", {"id": id})

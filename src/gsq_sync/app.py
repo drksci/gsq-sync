@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import shutil
+import time
 from functools import partial
 from dataclasses import replace
 from pathlib import Path
@@ -1125,6 +1126,7 @@ class HomeScreen(Screen):
         Binding("d",      "app.open_downloads", "queue",       priority=True),
         Binding("enter",  "start",        "download",    priority=True),
         Binding("r",      "rescan",       "refresh",     priority=True),
+        Binding("i",      "index_collection", "index",   priority=True),
         Binding("space",  "follow",       "follow",      priority=True),
         Binding("slash",  "search",       "filter",      priority=True),
         Binding("right",  "open_preview", "details",     priority=True),
@@ -1201,6 +1203,11 @@ class HomeScreen(Screen):
         margin-bottom: 1;
     }
 
+    #task-card {
+        height: auto;
+        margin-bottom: 1;
+    }
+
     #detail-card {
         height: auto;
         margin-bottom: 1;
@@ -1268,10 +1275,16 @@ class HomeScreen(Screen):
         self._rescan_task: Any = None
         self._catalogue_status = "[#8c8c94]Starting up…[/]"
         self._collection_refresh_status = "[#8c8c94]Waiting for catalogue[/]"
+        self._collection_refresh_progress = {"total": 1, "done": 0}
         self._filter_query = ""
         self._recent_groups: list[str] = []
         self._recent_group_counts: dict[str, int] = {}
         self._recent_more_count = 0
+        # Per-group last status-update timestamp — used to throttle phase-B UI.
+        self._last_status_time: dict[str, float] = {}
+        self._index_task: Any = None
+        # Per-group phase state: {"pct": float, "label": str}
+        self._group_phase: dict[str, dict[str, Any]] = {}
 
     def _say(self, msg: str) -> None:
         try:
@@ -1315,6 +1328,17 @@ class HomeScreen(Screen):
     def _count_markup(self, value: int, *, width: int = 7, color: str = "#ffffff") -> str:
         return f"[{color}]{fmt.count(value).rjust(width)}[/]"
 
+    @staticmethod
+    def _progress_cell(pct: float, label: str, width: int = 18) -> Text:
+        """Return a Rich Text that renders as a filled progress bar behind the label."""
+        from .palette import FG, PANEL, PRIMARY
+        padded = f" {label} ".ljust(width)[:width]
+        fill = int(round(pct * width))
+        text = Text(no_wrap=True, overflow="ellipsis")
+        text.append(padded[:fill], style=f"{FG} on {PRIMARY}")
+        text.append(padded[fill:], style=f"{FG} on {PANEL}")
+        return text
+
     def _group_meta(self, group_name: str | None) -> dict[str, Any] | None:
         if not group_name:
             return None
@@ -1327,19 +1351,24 @@ class HomeScreen(Screen):
         uri = meta.get("uri")
         return str(uri) if uri else None
 
-    def _status_for_group(self, group_name: str) -> str:
+    def _status_for_group(self, group_name: str) -> Text:
+        # If a tracked phase state exists for this group, render a progress bar.
+        phase = self._group_phase.get(group_name)
+        if phase is not None:
+            return self._progress_cell(float(phase.get("pct", 0.0)), phase.get("label", ""))
+
         local = self._local_rollups.get(group_name, {})
         pending = int(local.get("pending_files", 0) or 0)
         complete = int(local.get("complete_files", 0) or 0)
         if isinstance(self.app, GsqSyncApp):
             live = self.app.live_downloads.get(group_name)
             if live:
-                return live.get("status", "[#7aa2f7]active[/]")
+                return self._progress_cell(1.0, "active")
         if pending:
-            return f"[#e0af68]{fmt.count(pending)} queued[/]"
+            return self._progress_cell(0.0, f"{fmt.count(pending)} queued")
         if complete:
-            return f"[#9ece6a]{fmt.count(complete)} ready[/]"
-        return "[#8c8c94]catalogue only[/]"
+            return self._progress_cell(1.0, f"{fmt.count(complete)} ready")
+        return self._progress_cell(0.0, "catalogue only")
 
     def _mode_for_group(self, group_name: str) -> str:
         if group_name in self.cfg.followed_types:
@@ -1392,7 +1421,6 @@ class HomeScreen(Screen):
                 [
                     ("Catalogue cache", f"{fmt.count(len(self._groups))} report types"),
                     ("CKAN", self._catalogue_status),
-                    ("Background", self._collection_refresh_status),
                     (
                         "Recent week",
                         (
@@ -1407,6 +1435,28 @@ class HomeScreen(Screen):
                 ],
             )
         )
+
+    def _render_task_card(self) -> None:
+        try:
+            card = self.query_one("#task-card", Static)
+        except Exception:
+            return
+        live = self.app.live_downloads if isinstance(self.app, GsqSyncApp) else {}
+        try:
+            tasks = list(self.query_one("#titlebar", TitleBar).tasks.values())
+        except Exception:
+            tasks = []
+        active = self._collection_refresh_progress
+        total = max(int(active.get("total", 1) or 1), 1)
+        done = max(int(active.get("done", 0) or 0), 0)
+        bar = fmt.progress_bar(done, total, width=18)
+        rows = [
+            ("Refresh", self._collection_refresh_status),
+            ("Progress", f"[#7aa2f7]{bar}[/] [#ffffff]{done}/{total}[/]"),
+            ("Tasks", ", ".join(tasks[:2]) if tasks else "idle"),
+            ("Live", f"{fmt.count(len(live))} downloads active" if live else "no downloads"),
+        ]
+        card.update(self._make_kv_grid("Tasks", rows))
 
     def _render_catalogue_live(self, status: str, active: bool) -> None:
         try:
@@ -1504,6 +1554,7 @@ class HomeScreen(Screen):
                 yield DataTable(id="types-table", cursor_type="row", zebra_stripes=True)
             with Vertical(id="detail-pane"):
                 yield Static(id="catalogue-card", classes="card")
+                yield Static(id="task-card", classes="card")
                 yield Static(id="detail-card", classes="card")
         yield ActivityLine(id="activity")
         yield Footer()
@@ -1530,6 +1581,7 @@ class HomeScreen(Screen):
         )
         self._render_catalogue_live("[#e0af68]Loading cached catalogue and local index…[/]", True)
         self._render_catalogue_card()
+        self._render_task_card()
         self.call_after_refresh(self._resize_columns)
         self._bootstrap_task = self.run_worker(
             self._bootstrap_home(),
@@ -1593,6 +1645,7 @@ class HomeScreen(Screen):
             self._catalogue_status = "[#e0af68]Loading cached catalogue…[/]"
             self._render_catalogue_live("[#e0af68]Local index ready · loading cached catalogue…[/]", True)
         self._render_catalogue_card()
+        self._render_task_card()
         if self._groups:
             self._render_types(self._raw_types())
 
@@ -1609,6 +1662,7 @@ class HomeScreen(Screen):
         self._render_catalogue_live(f"[#7aa2f7]Loaded {len(cached)} cached report types · checking CKAN…[/]", True)
         self._render_types(cached)
         self._queue_collection_refresh(cached)
+        self._render_task_card()
         self._say(
             f"[#7aa2f7]{voice.glyph('ok')}[/] loaded {len(cached)} cached types "
             f"(refreshing from CKAN...)"
@@ -1646,6 +1700,7 @@ class HomeScreen(Screen):
             self._render_catalogue_live(f"[#9ece6a]Live catalogue ready · {len(types)} report types from CKAN[/]", False)
             self._render_types(types)
             self._queue_collection_refresh(types)
+            self._render_task_card()
             self._say(f"[#9ece6a]{voice.glyph('ok')}[/] "
                       f"refreshed {len(types)} types from CKAN")
             sounds.play("scan_done")
@@ -1674,63 +1729,145 @@ class HomeScreen(Screen):
             pass
 
     def _refresh_collection_metadata(self, types: list[dict[str, Any]]) -> None:
+        """Phase A — fast summary pass: one cheap CKAN count query per collection.
+
+        Populates ``_group_phase`` with a progress-bar state and updates each
+        row's status column as it goes. Does **not** download per-package data.
+        """
         total = len(types)
         log = _logger.get("home")
-        self._thread_call(self._begin_task, "refresh-collections", f"refreshing collection metadata 0/{total}")
         self._thread_call(
-            setattr,
-            self,
-            "_collection_refresh_status",
-            f"[#e0af68]0/{total} collections refreshed[/]",
+            self._begin_task, "refresh-collections",
+            f"summarising collections 0/{total}",
+        )
+        self._thread_call(
+            setattr, self, "_collection_refresh_status",
+            f"[#e0af68]0/{total} summarised[/]",
+        )
+        self._thread_call(
+            setattr, self, "_collection_refresh_progress",
+            {"total": total, "done": 0},
         )
         self._thread_call(self._render_catalogue_card)
+        self._thread_call(self._render_task_card)
         try:
             for index, item in enumerate(types, start=1):
                 name = item["name"]
                 title = item.get("title") or name
+
+                # Mark as "summarising" before the network call.
                 self._thread_call(
-                    self._begin_task,
-                    "refresh-collections",
-                    f"refreshing {title} ({index}/{total})",
+                    self._set_group_phase, name, 0.05, "summarising",
                 )
                 self._thread_call(
-                    setattr,
-                    self,
-                    "_collection_refresh_status",
-                    f"[#e0af68]{index - 1}/{total} refreshed[/]  "
-                    f"[#8c8c94]•[/]  indexing [#ffffff]{title}[/]",
+                    self._begin_task, "refresh-collections",
+                    f"summarising {title} ({index}/{total})",
                 )
-                self._thread_call(self._set_row_status, name, "[#7aa2f7]indexing[/]")
-                self._thread_call(self._render_catalogue_card)
-                log.info("collection refresh start %s (%s/%s)", name, index, total)
+                self._thread_call(
+                    setattr, self, "_collection_refresh_status",
+                    f"[#e0af68]{index - 1}/{total} summarised[/]  "
+                    f"[#8c8c94]•[/]  querying [#ffffff]{title}[/]",
+                )
+                log.info("phase-A summary start %s (%s/%s)", name, index, total)
                 try:
-                    snapshot = self._scan_collection_snapshot(name, item.get("uri"))
+                    summary = self._fetch_collection_summary(name, item.get("uri"))
+                    count = int(summary.get("count", 0) or 0)
                 except Exception as exc:
-                    log.warning("collection refresh failed %s: %s", name, exc)
-                    self._thread_call(self._set_row_status, name, "[#f7768e]index failed[/]")
+                    log.warning("phase-A summary failed %s: %s", name, exc)
+                    self._thread_call(
+                        self._set_group_phase, name, 0.0, "summary error",
+                    )
                     continue
-                self._local_rollups[name] = snapshot["rollup"]
+
+                # Update the cached group meta with the CKAN-reported count.
+                self._thread_call(self._update_group_count, name, count)
                 self._thread_call(
-                    setattr,
-                    self,
-                    "_collection_refresh_status",
-                    f"[#9ece6a]{index}/{total} refreshed[/]  "
+                    self._set_group_phase, name, 1.0, "summary ready",
+                )
+                self._thread_call(
+                    setattr, self, "_collection_refresh_status",
+                    f"[#9ece6a]{index}/{total} summarised[/]  "
                     f"[#8c8c94]•[/]  last [#ffffff]{title}[/]",
                 )
+                self._thread_call(
+                    setattr, self, "_collection_refresh_progress",
+                    {"total": total, "done": index},
+                )
                 self._thread_call(self._refresh_group_row, name)
-                self._thread_call(self._render_catalogue_card)
-                log.info("collection refresh done %s (%s/%s)", name, index, total)
+                self._thread_call(self._render_task_card)
+                log.info("phase-A summary done %s (%s/%s)", name, index, total)
         finally:
             self._thread_call(
-                setattr,
-                self,
-                "_collection_refresh_status",
-                f"[#9ece6a]{total}/{total} collections refreshed[/]",
+                setattr, self, "_collection_refresh_status",
+                f"[#9ece6a]{total}/{total} collections summarised[/]",
             )
-            self._thread_call(self._render_catalogue_card)
+            self._thread_call(self._render_task_card)
             self._thread_call(self._end_task, "refresh-collections")
 
-    def _scan_collection_snapshot(self, group: str, group_uri: str | None) -> dict[str, Any]:
+    def _fetch_collection_summary(
+        self,
+        group: str,
+        group_uri: str | None,
+    ) -> dict[str, Any]:
+        """Issue one ``rows=0`` CKAN query and return ``{count, remote_bytes}``."""
+        async def _run() -> dict[str, Any]:
+            client = CkanClient()
+            async with client:
+                return await client.collection_summary(group=group, group_uri=group_uri)
+        return asyncio.run(_run())
+
+    def _set_group_phase(self, group: str, pct: float, label: str) -> None:
+        """Update per-group phase state and refresh the status cell."""
+        self._group_phase[group] = {"pct": pct, "label": label}
+        cell = self._progress_cell(pct, label)
+        try:
+            table = self.query_one("#types-table", DataTable)
+            table.update_cell(group, "status", cell)
+        except Exception:
+            pass
+
+    def _update_group_count(self, group: str, count: int) -> None:
+        """Patch the in-memory group meta with a fresh CKAN count."""
+        for g in self._groups:
+            if g["name"] == group:
+                g["package_count"] = count
+                break
+
+    def _scan_collection_snapshot(
+        self,
+        group: str,
+        group_uri: str | None,
+        *,
+        collection_index: int | None = None,
+        collection_total: int | None = None,
+    ) -> dict[str, Any]:
+        """Phase B — full per-package index scan for a single collection.
+
+        Progress is throttled to at most one UI update per second per group.
+        """
+        _last_ui: list[float] = [0.0]
+        _THROTTLE = 1.0  # seconds
+
+        def _maybe_update_row(pct: float, label: str, force: bool = False) -> None:
+            now = time.monotonic()
+            if force or (now - _last_ui[0]) >= _THROTTLE:
+                _last_ui[0] = now
+                self._thread_call(self._set_group_phase, group, pct, label)
+                self._thread_call(self._render_task_card)
+
+        def _progress(payload: dict[str, Any]) -> None:
+            kind = payload.get("kind")
+            if kind == "page":
+                seen = int(payload.get("seen", 0) or 0)
+                count = int(payload.get("count", 0) or 0)
+                pct = (seen / count) if count > 0 else 0.0
+                page_num = (seen // 1000) + 1
+                total_pages = max((count + 999) // 1000, 1)
+                label = f"indexing · p{page_num}/{total_pages}"
+                # Force final update when done.
+                is_final = count > 0 and seen + payload.get("page_size", 0) >= count
+                _maybe_update_row(pct, label, force=is_final)
+
         async def _run_scan() -> dict[str, Any]:
             refresh_store = Store(self.cfg.sync_root)
             client = CkanClient()
@@ -1738,7 +1875,7 @@ class HomeScreen(Screen):
             try:
                 await refresh_store.init()
                 async with client as _:
-                    result = await engine.scan(group, group_uri=group_uri)
+                    result = await engine.scan(group, group_uri=group_uri, progress=_progress)
                 return {
                     "rollup": await refresh_store.get_group_rollup(group),
                     "scan": result,
@@ -1750,6 +1887,60 @@ class HomeScreen(Screen):
                     pass
 
         return asyncio.run(_run_scan())
+
+    async def _index_collection(self, group: str) -> None:
+        """Phase B — on-demand full index for a single collection."""
+        log = _logger.get("home")
+        group_uri = self._group_uri(group)
+        meta = self._group_meta(group)
+        title = (meta.get("title") or group) if meta else group
+
+        self._set_group_phase(group, 0.05, "indexing…")
+        self._begin_task("index", f"indexing {title}")
+        self._say(f"[#7aa2f7]{voice.glyph('active')}[/] indexing {title}…")
+        log.info("phase-B index start %s", group)
+        try:
+            snapshot = await asyncio.get_event_loop().run_in_executor(
+                None,
+                lambda: self._scan_collection_snapshot(group, group_uri),
+            )
+            self._local_rollups[group] = snapshot["rollup"]
+            self._set_group_phase(group, 1.0, "indexed")
+            self._refresh_group_row(group)
+            self._say(
+                f"[#9ece6a]{voice.glyph('ok')}[/] "
+                + voice.say(
+                    "success", "scan_complete",
+                    new=snapshot["scan"].new,
+                    updated=snapshot["scan"].updated,
+                )
+            )
+            sounds.play("new_reports" if snapshot["scan"].new > 0 else "scan_done")
+            log.info("phase-B index done %s new=%s updated=%s", group, snapshot["scan"].new, snapshot["scan"].updated)
+        except Exception as exc:
+            log.warning("phase-B index failed %s: %s", group, exc)
+            self._set_group_phase(group, 0.0, "index error")
+            self._say(f"[#f7768e]{voice.glyph('err')}[/] {exc}")
+            sounds.play("error")
+        finally:
+            self._end_task("index")
+
+    async def action_index_collection(self) -> None:
+        """Trigger a phase-B full index for the currently selected collection."""
+        if not self._ensure_selection():
+            self._say(
+                f"[#e0af68]{voice.glyph('warn')}[/] pick a report type first"
+            )
+            return
+        if self._index_task is not None and not self._index_task.is_finished:
+            self._say(f"[#e0af68]{voice.glyph('warn')}[/] index already running")
+            return
+        group = self._selected_group
+        self._index_task = self.run_worker(
+            self._index_collection(group),
+            exclusive=False,
+            group="collection-index",
+        )
 
     def _cursor_group(self) -> str | None:
         try:
@@ -1869,13 +2060,18 @@ class HomeScreen(Screen):
             self._render_detail_card()
             self._render_selection_context()
 
-    def _set_row_status(self, group: str, status_markup: str,
+    def _set_row_status(self, group: str, status_markup: "str | Text",
                         ready: str | None = None,
                         queued: str | None = None,
                         local_bytes: str | None = None) -> None:
+        # Resolve plain markup strings to Text so the bar always renders.
+        if isinstance(status_markup, str):
+            cell: "str | Text" = Text.from_markup(status_markup)
+        else:
+            cell = status_markup
         try:
             table = self.query_one("#types-table", DataTable)
-            table.update_cell(group, "status", status_markup)
+            table.update_cell(group, "status", cell)
             if ready is not None:
                 table.update_cell(group, "ready", ready)
             if queued is not None:

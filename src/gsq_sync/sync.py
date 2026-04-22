@@ -69,7 +69,13 @@ class SyncEngine:
 
     # ── scan ──────────────────────────────────────────────────────────────────
 
-    async def scan(self, group: str, *, group_uri: str | None = None) -> ScanResult:
+    async def scan(
+        self,
+        group: str,
+        *,
+        group_uri: str | None = None,
+        progress: Callable[[dict[str, Any]], None] | None = None,
+    ) -> ScanResult:
         """Paginate package_search filtered by metadata_modified since last scan.
 
         Upserts packages and resources to the store, records a scan_log entry.
@@ -91,7 +97,19 @@ class SyncEngine:
             if not packages:
                 break
 
-            for pkg in packages:
+            if progress is not None:
+                progress(
+                    {
+                        "kind": "page",
+                        "group": group,
+                        "start": start,
+                        "count": page.get("count", 0),
+                        "seen": start,
+                        "page_size": len(packages),
+                    }
+                )
+
+            for offset, pkg in enumerate(packages, start=1):
                 existing = await self._store.get_package(pkg["id"])
                 await self._store.upsert_package(
                     {
