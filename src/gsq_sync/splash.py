@@ -101,31 +101,31 @@ class SplashScreen(Screen):
     DEFAULT_CSS = f"""
     SplashScreen {{ align: center middle; background: {BG}; }}
     #splash-shell {{
-        width: 78;
-        max-width: 88;
-        padding: 1 2 2 2;
+        width: 72;
+        max-width: 78;
+        padding: 0 2 1 2;
         background: transparent;
     }}
     #splash-stack {{ width: 1fr; height: auto; align: center middle; }}
-    #flag {{ content-align: center middle; padding: 0 0 1 0; width: auto; }}
+    #flag {{ content-align: center middle; padding: 0; width: auto; }}
     #title {{
         color: {FG}; text-style: bold;
         content-align: center middle;
+        padding-top: 1;
     }}
     #tagline {{
-        color: {SECONDARY};
+        color: {FG_MUTED};
         content-align: center middle;
-        padding-bottom: 1;
     }}
     #status {{
         color: {ACCENT};
+        text-style: bold;
         content-align: center middle;
         text-align: center;
         padding-top: 1;
     }}
     #motd {{
         color: {PRIMARY};
-        text-style: italic;
         content-align: center middle;
         text-align: center;
         padding-top: 1;
@@ -178,12 +178,12 @@ class SplashScreen(Screen):
                         yield Static(motds.pick(), id="motd")
                     with Center():
                         yield Static(
-                            "Loading cached data first, then moving into the live catalogue.",
+                            "Opening the local mirror first, then rolling into the live catalogue.",
                             id="hint",
                         )
                     with Center():
                         yield Static(
-                            "Press any key or click to skip as soon as the screen unlocks.",
+                            "Press any key or click to skip once the splash unlocks.",
                             id="subhint",
                         )
 

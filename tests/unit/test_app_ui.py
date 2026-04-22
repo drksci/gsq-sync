@@ -322,6 +322,49 @@ async def test_right_opens_report_type_preview_screen(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_preview_slash_filters_rows_in_place(tmp_path, monkeypatch):
+    store = Store(tmp_path)
+    await _seed_store(store)
+    _mute_ui_side_effects(monkeypatch)
+    screen = PreviewBrowserScreen(
+        sync_root=tmp_path,
+        cfg=Config(sync_root=tmp_path, configured=True),
+        store=store,
+        client=StubClient(_report_types()),
+        group="coal",
+        group_title="Coal reports",
+    )
+    app = HomeHarness(screen)
+
+    async with app.run_test(size=(140, 40)) as pilot:
+        await pilot.pause()
+        await pilot.pause()
+
+        table = screen.query_one("#pb-table", DataTable)
+        assert table.row_count == 2
+
+        await pilot.press("/")
+        await pilot.pause()
+
+        field = screen.query_one("#pb-filter", Input)
+        assert field.has_focus
+
+        await pilot.press("b")
+        await pilot.pause()
+
+        assert table.row_count == 1
+        assert screen._selected_package == "pkg-coal-b"
+
+        await pilot.press("escape")
+        await pilot.pause()
+
+        assert table.row_count == 2
+        assert table.has_focus
+
+    await store.close()
+
+
+@pytest.mark.asyncio
 async def test_enter_starts_download_worker_from_home(tmp_path, monkeypatch):
     store = Store(tmp_path)
     await _seed_store(store)
@@ -360,19 +403,19 @@ async def test_slash_filters_and_escape_clears_home_table(tmp_path, monkeypatch)
     async with app.run_test(size=(140, 40)) as pilot:
         await pilot.pause()
 
-        screen.action_search()
+        await pilot.press("/")
         await pilot.pause()
         field = screen.query_one("#table-filter", Input)
-        field.value = "pet"
-        screen._filter_query = field.value
-        screen._render_types(screen._raw_types())
+        assert field.has_focus
+
+        await pilot.press("p", "e", "t")
         await pilot.pause()
 
         table = screen.query_one("#types-table", DataTable)
         assert table.row_count == 1
         assert screen._selected_group == "petroleum"
 
-        screen.action_clear_filter()
+        await pilot.press("escape")
         await pilot.pause()
 
         assert table.row_count == 2
@@ -515,22 +558,27 @@ async def test_rescan_success_does_not_play_error_sound(tmp_path, monkeypatch):
     cfg = replace(Config(sync_root=tmp_path, configured=True), followed_types=["coal"])
     played: list[str] = []
     monkeypatch.setattr("gsq_sync.app.sounds.play", lambda event: played.append(event))
+    monkeypatch.setattr("gsq_sync.app.CkanClient", lambda: StubClient())
 
     screen = HomeScreen(cfg, Stats(), store, StubClient(await store.list_report_types()))
     app = HomeHarness(screen)
 
     class FakeEngine:
+        def __init__(self, *_args, **_kwargs) -> None:
+            pass
+
         async def scan(self, group: str, **_: object) -> ScanResult:
             assert group == "coal"
             return ScanResult(new=0, updated=2, removed=0)
 
-    screen.engine = FakeEngine()  # type: ignore[assignment]
+    monkeypatch.setattr("gsq_sync.app.SyncEngine", FakeEngine)
 
     async with app.run_test(size=(140, 40)) as pilot:
         await pilot.pause()
         played.clear()
         await screen.action_rescan()
-        await pilot.pause()
+        for _ in range(3):
+            await pilot.pause()
 
         assert "error" not in played
         assert "scan_done" in played

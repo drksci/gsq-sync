@@ -401,6 +401,43 @@ class Store:
 
         return rollups
 
+    async def get_group_rollup(self, group: str) -> dict[str, Any]:
+        """Return the local package/resource summary for one report type."""
+        async with self._conn().execute(
+            """
+            SELECT
+                COUNT(DISTINCT package_id) AS packages,
+                SUM(CASE WHEN state = 'complete' THEN 1 ELSE 0 END) AS complete_files,
+                SUM(CASE WHEN state IN ('pending', 'partial', 'error') THEN 1 ELSE 0 END) AS pending_files,
+                COUNT(*) AS total_files,
+                SUM(COALESCE(size, 0)) AS remote_bytes,
+                SUM(
+                    CASE
+                        WHEN state = 'complete' THEN COALESCE(bytes_written, size, 0)
+                        ELSE COALESCE(bytes_written, 0)
+                    END
+                ) AS local_bytes
+            FROM resources
+            WHERE group_name = ?
+            """,
+            (group,),
+        ) as cur:
+            row = await cur.fetchone()
+        async with self._conn().execute(
+            "SELECT MAX(ts) AS last_scan FROM scan_log WHERE group_name = ?",
+            (group,),
+        ) as cur:
+            last_scan_row = await cur.fetchone()
+        return {
+            "packages": int((row["packages"] if row else 0) or 0),
+            "complete_files": int((row["complete_files"] if row else 0) or 0),
+            "pending_files": int((row["pending_files"] if row else 0) or 0),
+            "total_files": int((row["total_files"] if row else 0) or 0),
+            "remote_bytes": int((row["remote_bytes"] if row else 0) or 0),
+            "local_bytes": int((row["local_bytes"] if row else 0) or 0),
+            "last_scan": last_scan_row["last_scan"] if last_scan_row else None,
+        }
+
     async def list_package_rollups(
         self, group: str | None = None
     ) -> dict[str, dict[str, Any]]:

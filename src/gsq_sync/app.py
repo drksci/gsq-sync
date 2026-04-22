@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import shutil
+from functools import partial
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -47,13 +48,13 @@ class PreviewBrowserScreen(Screen):
     """Collection view for a report type, with live indexing and ad-hoc downloads."""
     BINDINGS = [
         Binding("left", "app.pop_screen", "back", priority=True),
-        Binding("escape", "app.pop_screen", "back", show=False, priority=True),
+        Binding("escape", "clear_filter", "clear", show=False, priority=True),
         Binding("q", "app.pop_screen", "back", show=False, priority=True),
         Binding("enter", "download_selected", "download", priority=True),
         Binding("r", "refresh_index", "refresh", priority=True),
         Binding("s", "cycle_sort", "sort", priority=True),
         Binding("space", "toggle_follow", "follow", priority=True),
-        Binding("slash", "search", "search", priority=True),
+        Binding("slash", "search", "filter", priority=True),
     ]
     DEFAULT_CSS = """
     PreviewBrowserScreen { background: $background; }
@@ -105,6 +106,13 @@ class PreviewBrowserScreen(Screen):
     #pb-table-subtitle {
         color: $text-muted;
         padding-bottom: 1;
+    }
+    #pb-filter {
+        display: none;
+        margin: 0 0 1 0;
+        background: $panel;
+        color: $foreground;
+        border: round $accent;
     }
     #pb-table {
         height: 1fr;
@@ -167,6 +175,7 @@ class PreviewBrowserScreen(Screen):
         self._download_task: Any = None
         self._state_timer = None
         self._sort_mode = "updated"
+        self._filter_query = ""
 
     def compose(self) -> ComposeResult:
         yield Static(
@@ -182,6 +191,10 @@ class PreviewBrowserScreen(Screen):
             with Vertical(id="pb-table-pane"):
                 yield Static("Reports", id="pb-table-kicker")
                 yield Static(id="pb-table-subtitle")
+                yield Input(
+                    placeholder="Filter reports by title, id, or filename…",
+                    id="pb-filter",
+                )
                 yield DataTable(id="pb-table", cursor_type="row", zebra_stripes=True)
                 yield Static(id="pb-empty")
             with Vertical(id="pb-side"):
@@ -228,28 +241,41 @@ class PreviewBrowserScreen(Screen):
         self.action_search()
 
     def _render_table_subtitle(self) -> None:
-        self.query_one("#pb-table-subtitle", Static).update(
+        subtitle = self.query_one("#pb-table-subtitle", Static)
+        if self._filter_query:
+            subtitle.update(
+                f"Filtering reports for [#7dcfff]{self._filter_query}[/]. "
+                f"Esc clears the filter. Sort: [#7aa2f7]{self._sort_mode}[/]."
+            )
+            return
+        subtitle.update(
             f"Indexed reports stay responsive while CKAN metadata refreshes in the background. "
             f"Sort: [#7aa2f7]{self._sort_mode}[/]."
         )
 
     def action_search(self) -> None:
-        self.app.push_screen(
-            SearchScreen(
-                self.client,
-                self.store,
-                scope_group=self.group,
-                scope_label=self.group_title,
-                scope_group_uri=self.group_uri,
-            ),
-            self._after_search,
-        )
+        field = self.query_one("#pb-filter", Input)
+        field.display = True
+        field.focus()
+        field.cursor_position = len(field.value)
 
     def _after_search(self, hit: SearchHit | None) -> None:
         if hit is None:
             return
         if hit.package_id:
             self._move_to_package(hit.package_id)
+
+    def action_clear_filter(self) -> None:
+        field = self.query_one("#pb-filter", Input)
+        if self._filter_query or field.has_focus:
+            self._filter_query = ""
+            field.value = ""
+            field.display = False
+            self._render_table_subtitle()
+            self._render_rows()
+            self.query_one("#pb-table", DataTable).focus()
+            return
+        self.app.pop_screen()
 
     def _count_markup(self, value: int, *, width: int = 6, color: str = "#ffffff") -> str:
         return f"[{color}]{fmt.count(value).rjust(width)}[/]"
@@ -403,6 +429,31 @@ class PreviewBrowserScreen(Screen):
         table = self.query_one("#pb-table", DataTable)
         empty = self.query_one("#pb-empty", Static)
         table.clear(columns=False)
+
+        def _package_matches(package: dict[str, Any]) -> bool:
+            query = self._filter_query.strip().lower()
+            if not query:
+                return True
+            title = (package.get("title") or package["id"]).lower()
+            if query in title or query in package["id"].lower():
+                return True
+            for resource in self._package_resources.get(package["id"], []):
+                filename = str(resource.get("filename") or "").lower()
+                if query in filename:
+                    return True
+            return False
+
+        def _highlight_title(package: dict[str, Any]) -> Text:
+            title = package.get("title") or package["id"]
+            rich_title = Text(title)
+            query = self._filter_query.strip()
+            if not query:
+                return rich_title
+            idx = title.lower().find(query.lower())
+            if idx >= 0:
+                rich_title.stylize("bold #7dcfff", idx, idx + len(query))
+            return rich_title
+
         def _sort_key(package: dict[str, Any]) -> tuple:
             rollup = self._package_rollups.get(package["id"], {})
             if self._sort_mode == "title":
@@ -418,11 +469,14 @@ class PreviewBrowserScreen(Screen):
             key=_sort_key,
             reverse=self._sort_mode == "updated",
         )
+        if self._filter_query:
+            rows = [package for package in rows if _package_matches(package)]
+
         for package in rows:
             rollup = self._package_rollups.get(package["id"], {})
             table.add_row(
                 self._package_status(package["id"]),
-                package.get("title") or package["id"],
+                _highlight_title(package),
                 self._count_markup(int(rollup.get("total_files", 0) or 0)),
                 self._count_markup(int(rollup.get("complete_files", 0) or 0), color="#7aa2f7"),
                 self._count_markup(int(rollup.get("pending_files", 0) or 0), color="#e0af68"),
@@ -442,7 +496,10 @@ class PreviewBrowserScreen(Screen):
                 pass
         else:
             self._selected_package = None
-            empty.update("[#8c8c94]No indexed reports yet. Refresh to pull package metadata from CKAN.[/]")
+            if self._filter_query:
+                empty.update("[#8c8c94]No reports match this filter in the current collection.[/]")
+            else:
+                empty.update("[#8c8c94]No indexed reports yet. Refresh to pull package metadata from CKAN.[/]")
         self._render_summary()
         self._render_detail()
 
@@ -468,9 +525,11 @@ class PreviewBrowserScreen(Screen):
         should_scan = force_scan or (index_if_empty and not packages)
         if should_scan:
             self._set_status("[#e0af68]Indexing collection from CKAN…[/]", active=True)
+            refresh_store = Store(self.cfg.sync_root)
             try:
+                await refresh_store.init()
                 client = CkanClient()
-                engine = SyncEngine(self.cfg, self.store, client)
+                engine = SyncEngine(self.cfg, refresh_store, client)
                 async with client as _:
                     await engine.scan(self.group, group_uri=self.group_uri)
             except Exception as exc:
@@ -478,6 +537,11 @@ class PreviewBrowserScreen(Screen):
                     f"[#f7768e]Index refresh failed: {exc}[/]",
                     active=False,
                 )
+            finally:
+                try:
+                    await refresh_store.close()
+                except Exception:
+                    pass
             packages = await self.store.list_all_packages(self.group)
         self._packages = packages
         resources = await self.store.list_all_resources(self.group)
@@ -632,6 +696,18 @@ class PreviewBrowserScreen(Screen):
     def on_data_table_row_highlighted(self, ev: DataTable.RowHighlighted) -> None:
         self._selected_package = ev.row_key.value if ev.row_key else None
         self._render_detail()
+
+    def on_input_changed(self, event: Input.Changed) -> None:
+        if event.input.id != "pb-filter":
+            return
+        self._filter_query = event.value
+        self._render_table_subtitle()
+        self._render_rows()
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        if event.input.id != "pb-filter":
+            return
+        self.query_one("#pb-table", DataTable).focus()
 
 
 class PreflightModal(ModalScreen[Path | None]):
@@ -806,7 +882,7 @@ class ActivityLine(Static):
         self._timer = None
 
     def on_mount(self) -> None:
-        self._timer = self.set_interval(0.12, self._tick)
+        self._timer = self.set_interval(0.2, self._tick)
 
     def on_unmount(self) -> None:
         try:
@@ -904,7 +980,10 @@ class DownloadsScreen(Screen):
         self._uri_map: dict[str, str] = {}
 
     def compose(self) -> ComposeResult:
-        yield Static("  Downloads and Queue    [dim](left back · right details)[/]", id="dl-title")
+        yield Static(
+            "  Downloads and Queue    [dim](left back · right details · space pause · x cancel)[/]",
+            id="dl-title",
+        )
         yield Static(id="dl-summary")
         with Vertical(id="dl-body"):
             with Vertical(id="dl-table-wrap"):
@@ -1043,6 +1122,7 @@ class DownloadsScreen(Screen):
 class HomeScreen(Screen):
     # Bindings use priority=True so they still fire when DataTable has focus.
     BINDINGS = [
+        Binding("d",      "app.open_downloads", "queue",       priority=True),
         Binding("enter",  "start",        "download",    priority=True),
         Binding("r",      "rescan",       "refresh",     priority=True),
         Binding("space",  "follow",       "follow",      priority=True),
@@ -1184,6 +1264,8 @@ class HomeScreen(Screen):
         self._active_task: Any = None
         self._refresh_task: Any = None
         self._collection_refresh_task: Any = None
+        self._bootstrap_task: Any = None
+        self._rescan_task: Any = None
         self._catalogue_status = "[#8c8c94]Starting up…[/]"
         self._collection_refresh_status = "[#8c8c94]Waiting for catalogue[/]"
         self._filter_query = ""
@@ -1291,7 +1373,7 @@ class HomeScreen(Screen):
         else:
             recent_label = "Recent CKAN updates will pin here after refresh."
         subtitle.update(
-            f"{recent_label} Space follows, Enter downloads, Right opens collection details."
+            f"{recent_label} Space follows, Enter downloads, Right opens details, D opens queue."
         )
 
     def _render_catalogue_card(self) -> None:
@@ -1336,7 +1418,10 @@ class HomeScreen(Screen):
         spinner.display = active
 
     def _render_detail_card(self) -> None:
-        card = self.query_one("#detail-card", Static)
+        try:
+            card = self.query_one("#detail-card", Static)
+        except Exception:
+            return
         meta = self._group_meta(self._selected_group)
         if meta is None:
             card.update(
@@ -1445,17 +1530,21 @@ class HomeScreen(Screen):
         )
         self._render_catalogue_live("[#e0af68]Loading cached catalogue and local index…[/]", True)
         self._render_catalogue_card()
-        await self._load_local_rollups()
-        await self._load_cached_types()
         self.call_after_refresh(self._resize_columns)
-        self._refresh_task = self.run_worker(
-            self._refresh_types_from_ckan(),
+        self._bootstrap_task = self.run_worker(
+            self._bootstrap_home(),
             exclusive=True,
-            group="catalogue-refresh",
+            group="home-bootstrap",
         )
 
     async def on_unmount(self) -> None:
-        for task in (self._refresh_task, self._active_task, self._collection_refresh_task):
+        for task in (
+            self._bootstrap_task,
+            self._refresh_task,
+            self._active_task,
+            self._collection_refresh_task,
+            self._rescan_task,
+        ):
             try:
                 if task is not None:
                     task.cancel()
@@ -1464,6 +1553,15 @@ class HomeScreen(Screen):
 
     def on_resize(self, _) -> None:
         self.call_after_refresh(self._resize_columns)
+
+    async def _bootstrap_home(self) -> None:
+        await self._load_local_rollups()
+        await self._load_cached_types()
+        self._refresh_task = self.run_worker(
+            self._refresh_types_from_ckan(),
+            exclusive=True,
+            group="catalogue-refresh",
+        )
 
     def _resize_columns(self) -> None:
         try:
@@ -1560,48 +1658,98 @@ class HomeScreen(Screen):
         if not types:
             return
         self._collection_refresh_task = self.run_worker(
-            self._refresh_collection_metadata(types),
+            partial(self._refresh_collection_metadata, types),
             exclusive=True,
             group="collection-refresh",
+            thread=True,
         )
 
-    async def _refresh_collection_metadata(self, types: list[dict[str, Any]]) -> None:
-        total = len(types)
-        self._begin_task("refresh-collections", f"refreshing collection metadata 0/{total}")
-        self._collection_refresh_status = f"[#e0af68]0/{total} collections refreshed[/]"
-        self._render_catalogue_card()
-        client = CkanClient()
-        engine = SyncEngine(self.cfg, self.store, client)
+    def _thread_call(self, fn: Any, *args: Any, **kwargs: Any) -> None:
+        app = getattr(self, "app", None)
+        if app is None:
+            return
         try:
-            async with client as _:
-                for index, item in enumerate(types, start=1):
-                    name = item["name"]
-                    title = item.get("title") or name
-                    self._begin_task("refresh-collections", f"refreshing {title} ({index}/{total})")
-                    self._collection_refresh_status = (
-                        f"[#e0af68]{index - 1}/{total} refreshed[/]  "
-                        f"[#8c8c94]•[/]  indexing [#ffffff]{title}[/]"
-                    )
-                    self._set_row_status(name, "[#7aa2f7]indexing[/]")
-                    self._render_catalogue_card()
-                    try:
-                        await engine.scan(name, group_uri=item.get("uri"))
-                    except Exception:
-                        self._set_row_status(name, "[#f7768e]index failed[/]")
-                        await asyncio.sleep(0)
-                        continue
-                    await self._load_local_rollups(preserve_status=True)
-                    self._collection_refresh_status = (
-                        f"[#9ece6a]{index}/{total} refreshed[/]  "
-                        f"[#8c8c94]•[/]  last [#ffffff]{title}[/]"
-                    )
-                    self._render_catalogue_card()
-                    self._render_types(self._raw_types())
-                    await asyncio.sleep(0)
+            app.call_from_thread(fn, *args, **kwargs)
+        except Exception:
+            pass
+
+    def _refresh_collection_metadata(self, types: list[dict[str, Any]]) -> None:
+        total = len(types)
+        log = _logger.get("home")
+        self._thread_call(self._begin_task, "refresh-collections", f"refreshing collection metadata 0/{total}")
+        self._thread_call(
+            setattr,
+            self,
+            "_collection_refresh_status",
+            f"[#e0af68]0/{total} collections refreshed[/]",
+        )
+        self._thread_call(self._render_catalogue_card)
+        try:
+            for index, item in enumerate(types, start=1):
+                name = item["name"]
+                title = item.get("title") or name
+                self._thread_call(
+                    self._begin_task,
+                    "refresh-collections",
+                    f"refreshing {title} ({index}/{total})",
+                )
+                self._thread_call(
+                    setattr,
+                    self,
+                    "_collection_refresh_status",
+                    f"[#e0af68]{index - 1}/{total} refreshed[/]  "
+                    f"[#8c8c94]•[/]  indexing [#ffffff]{title}[/]",
+                )
+                self._thread_call(self._set_row_status, name, "[#7aa2f7]indexing[/]")
+                self._thread_call(self._render_catalogue_card)
+                log.info("collection refresh start %s (%s/%s)", name, index, total)
+                try:
+                    snapshot = self._scan_collection_snapshot(name, item.get("uri"))
+                except Exception as exc:
+                    log.warning("collection refresh failed %s: %s", name, exc)
+                    self._thread_call(self._set_row_status, name, "[#f7768e]index failed[/]")
+                    continue
+                self._local_rollups[name] = snapshot["rollup"]
+                self._thread_call(
+                    setattr,
+                    self,
+                    "_collection_refresh_status",
+                    f"[#9ece6a]{index}/{total} refreshed[/]  "
+                    f"[#8c8c94]•[/]  last [#ffffff]{title}[/]",
+                )
+                self._thread_call(self._refresh_group_row, name)
+                self._thread_call(self._render_catalogue_card)
+                log.info("collection refresh done %s (%s/%s)", name, index, total)
         finally:
-            self._collection_refresh_status = f"[#9ece6a]{total}/{total} collections refreshed[/]"
-            self._render_catalogue_card()
-            self._end_task("refresh-collections")
+            self._thread_call(
+                setattr,
+                self,
+                "_collection_refresh_status",
+                f"[#9ece6a]{total}/{total} collections refreshed[/]",
+            )
+            self._thread_call(self._render_catalogue_card)
+            self._thread_call(self._end_task, "refresh-collections")
+
+    def _scan_collection_snapshot(self, group: str, group_uri: str | None) -> dict[str, Any]:
+        async def _run_scan() -> dict[str, Any]:
+            refresh_store = Store(self.cfg.sync_root)
+            client = CkanClient()
+            engine = SyncEngine(self.cfg, refresh_store, client)
+            try:
+                await refresh_store.init()
+                async with client as _:
+                    result = await engine.scan(group, group_uri=group_uri)
+                return {
+                    "rollup": await refresh_store.get_group_rollup(group),
+                    "scan": result,
+                }
+            finally:
+                try:
+                    await refresh_store.close()
+                except Exception:
+                    pass
+
+        return asyncio.run(_run_scan())
 
     def _cursor_group(self) -> str | None:
         try:
@@ -1679,7 +1827,47 @@ class HomeScreen(Screen):
         self._render_catalogue_card()
         self._render_detail_card()
         self._render_selection_context()
-        self.call_after_refresh(self._resize_columns)
+
+    def _refresh_group_row(self, group: str) -> None:
+        meta = self._group_meta(group)
+        if meta is None:
+            return
+        local = self._local_rollups.get(group, {})
+        from .palette import FG, FG_MUTED, PRIMARY, SECONDARY, SUCCESS, WARNING
+
+        is_followed = group in set(self.cfg.followed_types)
+        is_recent = group in set(self._recent_groups)
+        tick = f"[{SUCCESS}]▣[/]" if is_followed else f"[{FG_MUTED}]☐[/]"
+        prefix = f"[{PRIMARY}]●[/] " if is_recent else ""
+        title = meta.get("title") or meta["name"]
+        try:
+            table = self.query_one("#types-table", DataTable)
+            table.update_cell(group, "follow", tick)
+            table.update_cell(group, "mode", self._mode_for_group(group))
+            table.update_cell(group, "type", f"{prefix}{title}")
+            table.update_cell(
+                group,
+                "count",
+                self._count_markup(int(meta.get("package_count", 0) or 0), color=FG),
+            )
+            table.update_cell(
+                group,
+                "ready",
+                self._count_markup(int(local.get("complete_files", 0) or 0), color=SECONDARY),
+            )
+            table.update_cell(
+                group,
+                "queued",
+                self._count_markup(int(local.get("pending_files", 0) or 0), color=WARNING),
+            )
+            table.update_cell(group, "remote", fmt.bytes_(int(local.get("remote_bytes", 0) or 0)))
+            table.update_cell(group, "local", fmt.bytes_(int(local.get("local_bytes", 0) or 0)))
+            table.update_cell(group, "status", self._status_for_group(group))
+        except Exception:
+            pass
+        if self._selected_group == group:
+            self._render_detail_card()
+            self._render_selection_context()
 
     def _set_row_status(self, group: str, status_markup: str,
                         ready: str | None = None,
@@ -1701,6 +1889,17 @@ class HomeScreen(Screen):
         self._selected_group = ev.row_key.value if ev.row_key else None
         self._render_detail_card()
         self._render_selection_context()
+
+    def on_input_changed(self, event: Input.Changed) -> None:
+        if event.input.id != "table-filter":
+            return
+        self._filter_query = event.value
+        self._render_types(self._raw_types())
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        if event.input.id != "table-filter":
+            return
+        self.action_focus_list()
 
     def _ensure_selection(self) -> str | None:
         if self._selected_group:
@@ -1858,24 +2057,40 @@ class HomeScreen(Screen):
     async def action_rescan(self) -> None:
         if not self._ensure_selection():
             return
-        self._say(f"[#7aa2f7]{voice.glyph('active')}[/] {voice.say('status', 'scanning')}")
-        self._begin_task("scan", f"scanning {self._selected_group}")
+        if self._rescan_task is not None and not self._rescan_task.is_finished:
+            self._say(f"[#e0af68]{voice.glyph('warn')}[/] refresh already running")
+            return
+        group = self._selected_group
+        self._rescan_task = self.run_worker(
+            partial(self._run_rescan, group),
+            exclusive=True,
+            group="group-rescan",
+            thread=True,
+        )
+
+    def _run_rescan(self, group: str) -> None:
+        self._thread_call(self._say, f"[#7aa2f7]{voice.glyph('active')}[/] {voice.say('status', 'scanning')}")
+        self._thread_call(self._begin_task, "scan", f"scanning {group}")
+        log = _logger.get("home")
         try:
-            async with self.client as _:
-                r = await self.engine.scan(
-                    self._selected_group,
-                    group_uri=self._group_uri(self._selected_group),
-                )
-            self._say(f"[#9ece6a]{voice.glyph('ok')}[/] "
-                      + voice.say("success", "scan_complete",
-                                  new=r.new, updated=r.updated))
-            sounds.play("new_reports" if r.new > 0 else "scan_done")
-            await self._load_local_rollups()
+            log.info("manual rescan start %s", group)
+            snapshot = self._scan_collection_snapshot(group, self._group_uri(group))
+            self._local_rollups[group] = snapshot["rollup"]
+            self._thread_call(self._refresh_group_row, group)
+            self._thread_call(
+                self._say,
+                f"[#9ece6a]{voice.glyph('ok')}[/] "
+                + voice.say("success", "scan_complete",
+                            new=snapshot["scan"].new, updated=snapshot["scan"].updated),
+            )
+            self._thread_call(sounds.play, "new_reports" if snapshot["scan"].new > 0 else "scan_done")
+            log.info("manual rescan done %s", group)
         except Exception as e:
-            self._say(f"[#f7768e]{voice.glyph('err')}[/] {e}")
-            sounds.play("error")
+            log.warning("manual rescan failed %s: %s", group, e)
+            self._thread_call(self._say, f"[#f7768e]{voice.glyph('err')}[/] {e}")
+            self._thread_call(sounds.play, "error")
         finally:
-            self._end_task("scan")
+            self._thread_call(self._end_task, "scan")
 
     def action_focus_list(self) -> None:
         try:
@@ -2000,15 +2215,46 @@ class HomeScreen(Screen):
 class GsqSyncApp(App):
     TITLE = "gsq-sync"
     SUB_TITLE = "Queensland geoscience · CKAN mirror"
-    ENABLE_COMMAND_PALETTE = True
+    ENABLE_COMMAND_PALETTE = False
     CSS = """
-    Screen { background: $background; }
+    App {
+        background: $background;
+        color: $foreground;
+    }
+    Screen {
+        background: $background;
+        color: $foreground;
+    }
+    Static, Label, Rule, Markdown {
+        color: $foreground;
+    }
+    Footer {
+        background: $surface;
+        color: $foreground;
+    }
+    Input {
+        background: $panel;
+        color: $foreground;
+        border: round $panel;
+    }
+    Input:focus {
+        border: round $accent;
+    }
+    Button {
+        background: $panel;
+        color: $foreground;
+    }
+    Button.-primary {
+        background: $primary;
+        color: $surface;
+        text-style: bold;
+    }
     """
 
     # App-level quit — priority so it fires regardless of focused widget
     # or any Screen binding that might have caught the same key.
     BINDINGS = [
-        Binding("d",       "open_downloads", "downloads", show=True, priority=True),
+        Binding("d",       "open_downloads", "queue", show=True, priority=True),
         Binding("q",       "quit_now", "quit", show=True, priority=True),
         Binding("ctrl+c",  "quit_now", "quit", show=False, priority=True),
         Binding("ctrl+q",  "quit_now", "quit", show=False, priority=True),
