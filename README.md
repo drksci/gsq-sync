@@ -5,6 +5,10 @@
 
 # gsq-sync
 
+<p align="center">
+  <a href="https://drksci.com"><picture><source media="(prefers-color-scheme: dark)" srcset="https://drksci.com/badge/by-drksci-dark.svg"><img src="https://drksci.com/badge/by-drksci.svg" alt="by drksci" height="20"></picture></a>
+</p>
+
 A retro-flavoured CLI tool that mirrors the Queensland Geological Survey's open data catalogue to your disk. 104,806 geoscience reports, Textual TUI, live search, delta-sync, BibTeX sidecars, and all the vintage vibes.
 
 **This tool is not affiliated with the Geological Survey of Queensland (GSQ).** It's a third-party mirror service for accessing publicly available open data.
@@ -211,3 +215,9 @@ Report data is sourced from the [Queensland Geological Survey open data portal](
 ---
 
 by [d/rksci](https://drksci.com) · [GitHub](https://github.com/drksci/gsq-sync)
+
+## Support
+
+gsq-sync keeps 104,806 geoscience reports a keystroke away. The goal is keeping the mirror in step as the catalogue changes, and keeping the splash screen funny. Shout a beer to keep both going.
+
+<p><a href="https://ko-fi.com/Z6F22BJVPR"><picture><source media="(prefers-color-scheme: dark)" srcset="https://drksci.com/badge/shout-a-beer-dark.svg"><img src="https://drksci.com/badge/shout-a-beer.svg" alt="Shout a beer on Ko-fi" height="20"></picture></a></p>
